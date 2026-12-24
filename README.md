@@ -4,88 +4,75 @@
 
 # Winlator OctaFX
 
-**Winlator OctaFX** is an optimized Windows translation and gaming runtime for Android (ARM64), focusing on low-latency direct display presentation, Vulkan GPU compute frame interpolation, and streamlined Direct3D-to-Vulkan execution.
+My personal fork of [Winlator Ludashi](https://github.com/StevenMXZ/Winlator-Ludashi) where I tinker with running Windows games smoother on Android (ARM64) — mostly playing around with Vulkan frame interpolation, tighter frame pacing, Arm ASR upscaling experiments, and keeping memory/sync sane on Adreno phones.
 
-Based on upstream work by [brunodev85](https://github.com/brunodev85/winlator), [Pipetto-crypto](https://github.com/Pipetto-crypto/winlator), and [StevenMXZ](https://github.com/StevenMXZ/Winlator-Ludashi).
+Built on top of awesome work by [brunodev85](https://github.com/brunodev85/winlator), [Pipetto-crypto](https://github.com/Pipetto-crypto/winlator), and [StevenMXZ](https://github.com/StevenMXZ/Winlator-Ludashi).
 
----
-
-## Technical Overview
-
-### 1. Frame Generation Engine (Dual Execution Modes)
-Winlator OctaFX provides two distinct frame interpolation backends to increase perceived visual motion smoothness:
-
-* **Mode 1: Adreno GPU Compute (Vulkan Compute Shader)**
-  - Compiles and dispatches the `lsfg_interpolate_spv` compute shader directly on Adreno GPU ALUs via Vulkan.
-  - Utilizes a dedicated 3-binding descriptor set layout:
-    - `binding 0`: `sampler2D` (Previous frame)
-    - `binding 1`: `sampler2D` (Current frame)
-    - `binding 2`: `image2D` (Output intermediate storage image)
-  - Zero-copy swapchain buffer import via Android `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`).
-  - Executes as a standard GPU compute pass without CPU interpolation overhead.
-
-* **Mode 2: OctaFX Motion Engine (Parallel ARM NEON SIMD)**
-  - Multi-threaded block-matching motion estimation running across persistent CPU worker threads.
-  - Leverages 128-bit ARM NEON vector instructions for luma downsampling and sum of absolute differences (SAD) calculations.
-  - **HUD & Crosshair Protection**: Automatically detects static 2D interface elements (crosshairs, health bars, minimaps, subtitle text) and zeroes their motion displacement to prevent UI smearing during camera pans.
-  - **Vector Field Smoothing**: Applies a spatial 3x3 median filter across motion blocks to reduce boundary tearing.
-  - Also initializes Qualcomm QNN HTP device and context handles as an architectural staging hook for future compiled tensor graph execution.
-
-### 2. DisplayX Direct Surface Presentation & Frame Pacing
-* **Hardware Compositor Direct Pass**: Utilizes Android `SurfaceControl` and `ASurfaceTransaction` to deliver buffers directly to `SurfaceFlinger`, bypassing standard Android View hierarchy redraw overhead.
-* **Rolling Interval Micro-Pacing**: Calculates dynamic rolling frame intervals ($T$). Synthesized intermediate frames are presented at $T / 2$ followed by the native frame to maintain regular presentation cadence on high-refresh AMOLED panels.
-* **Fence Synchronization**: Properly coordinates native release fences to avoid swapchain tearing and buffer race conditions.
-
-### 3. DXVK Async Pipeline Compilation
-* Pre-configured with asynchronous pipeline compilation (`dxvk.enableAsync = true`, `dxvk.gpl = true`, `dxvk.gplAsyncCache = true`) directly in container configurations.
-* Writes localized `dxvk.conf` directly into container system directories to reduce shader compilation stutter across Direct3D 9, 10, and 11 games.
-
-### 4. Memory Management & Process Defense
-* **Proactive Memory Scavenging**: Listens for Android OS memory pressure callbacks (`onTrimMemory` / `onLowMemory`) and invokes `mallopt(M_PURGE)` to promptly return unused heap arenas back to the Linux kernel.
-* **Process Priority Optimization**: Configures container process priority and large heap flags (`android:largeHeap="true"`) to reduce unexpected terminations by Android's LowMemoryKiller (`lmkd`) under heavy load.
-
-### 5. Repository Security & Release Integrity
-* **Hardened Credential Management**: Keystores and plaintext passwords are not stored in the repository.
-* **Clean CI Build Pipeline**: GitHub Actions signs official releases using repository secrets with an automated self-signed fallback for fork and local open-source builds.
+> **Heads up:** This is a tinkerer's hobby fork, not a commercial release. Expect rough edges and experimental features while things evolve.
 
 ---
 
-## Configuration Reference
+## What's Different in OctaFX
 
-| Setting | Recommended Value | Notes |
+### 1. Frame Generation (Two Backends)
+- **Mode 1 — Adreno GPU Compute (`lsfg_interpolate.comp`):**
+  Runs a validated Khronos SPIR-V compute shader directly on the GPU (16×16 workgroups, push constants, HUD preservation). Uses a 3-binding descriptor layout (prev frame, current frame, output storage image) and zero-copy `AHardwareBuffer` imports with refcounting and a bounded 8-image cache.
+- **Mode 2 — OctaFX Motion Engine (ARM NEON SIMD):**
+  Multi-threaded block-matching motion estimation on the CPU using 128-bit NEON instructions with a branch-free interior SAD path and `parallelFor` batching (slice 0 runs on the caller thread to cut lock contention). Includes a 3×3 median filter for smoothing and basic HUD/crosshair protection so static UI doesn't smear during camera pans.
+
+### 2. Arm ASR Upscaling Integration (new in `v1.2.0`)
+- Vendored upstream **Arm Accuracy Super Resolution (ASR)** core with prebuilt 16-bit SPIR-V blobs for Android ARM64.
+- Added `ArmASRContext` (Vulkan capability probing + scratch allocation) and `ArmASRTestPipeline` (3D procedural G-buffer with analytic depth, velocity, and jitter), wired through `VulkanXServerView` JNI hooks for on-device probing and benchmarking.
+
+### 3. DisplayX Direct Presentation, Pacing & ADPF
+- Uses Android `SurfaceControl` and `ASurfaceTransaction` to hand frames straight to `SurfaceFlinger`, skipping Android View redraw overhead.
+- Monotonic nanosecond micro-pacing that targets midpoint deadlines, drops late/obsolete synthetic frames, and avoids holding back native frames.
+- Reports actual active CPU/GPU work duration (excluding pacing sleep) to Android's **ADPF** Performance Hint API.
+- Full `VkResult` checks, fence sync, and device-loss handling so buffers aren't torn down while still in flight.
+
+### 4. DXVK Async & Memory Hygiene
+- Pre-configures DXVK async pipeline compilation (`dxvk.enableAsync`, `dxvk.gpl`, `dxvk.gplAsyncCache`) in container configs to help cut down shader stutter in D3D9/10/11 games.
+- Hooks Android `onTrimMemory` / `onLowMemory` to call `mallopt(M_PURGE)` and return unused heap pages back to the kernel, plus `android:largeHeap="true"` to keep `lmkd` a bit calmer under heavy games.
+
+### 5. Clean Release Signing
+- No keystores or passwords committed in the repo. `build.gradle` expects signing credentials via env vars or properties for official release builds.
+
+---
+
+## Quick Settings That Usually Work Well
+
+| Setting | Starting Point | Why |
 | :--- | :--- | :--- |
-| **Graphics Driver** | Custom Turnip (Adreno 7xx) | Open-source Vulkan driver with optimized GMEM tile management |
-| **DXVK Version** | DXVK 2.4 / 2.3.1 / 1.10.3-async | Select based on title compatibility |
-| **Frame Generation** | Mode 1 (GPU Compute) | Dispatches compute interpolation on GPU ALUs |
-| **Box64 / FEX Preset** | Performance / Stability | Select based on translation compatibility |
-| **Audio Driver** | AAudio Native / PulseAudio | Low-latency audio streaming |
+| **Graphics Driver** | Custom Turnip (Adreno 7xx) | Open-source Vulkan driver with better GMEM tile handling |
+| **DXVK** | 2.4 / 2.3.1 / 1.10.3-async | Depends on the game — try switching if something glitches |
+| **Frame Generation** | Mode 1 (GPU Compute) | Keeps interpolation work on the GPU instead of burning CPU cores |
+| **Box64 / FEX Preset** | Performance or Stability | Use Stability when a game crashes or acts weird |
+| **Audio Driver** | AAudio Native / PulseAudio | AAudio is usually lower latency |
 
 ---
 
-## Building from Source
+## Building From Source
 
-### Prerequisites
-* Android NDK (`29.0.14206865` or r25c+)
-* Android SDK (API 28–35)
-* JDK 17
-* `glslang-tools`, `ninja-build`, `zstd`
+**Prerequisites:** Android NDK (`29.0.14206865` or r25c+), Android SDK (API 28–35), JDK 17, `glslang-tools`, `ninja-build`, `zstd`.
 
-### Build Command
 ```bash
 git clone https://github.com/octavia-23/Winlator-OctaFX.git -b 4.1
 cd Winlator-OctaFX
 ./gradlew assembleRelease
 ```
-The compiled APK will be located at `app/build/outputs/apk/release/Winlator-OctaFX-v1.1.0.apk`.
+
+The current release version is **`v1.2.0`** (check the [Releases page](https://github.com/octavia-23/Winlator-OctaFX/releases) for prebuilt APKs).
 
 ---
 
-## Third-Party Components & Acknowledgments
+## Credits
 
-* **Winlator** by [brunodev85](https://github.com/brunodev85/winlator)
-* **Winlator Bionic** by [Pipetto-crypto](https://github.com/Pipetto-crypto/winlator)
-* **Winlator Ludashi** by [StevenMXZ](https://github.com/StevenMXZ/Winlator-Ludashi)
-* **Wine** by [WineHQ](https://www.winehq.org/)
-* **Box86 / Box64** by [ptitSeb](https://github.com/ptitSeb)
-* **FEX-Emu** by [FEX-Emu Team](https://github.com/FEX-Emu/FEX)
-* **Mesa (Turnip / Zink / VirGL)** by [Mesa3D](https://www.mesa3d.org) & [Danylo Piliaiev](https://blogs.igalia.com/dpiliaiev/)
+This project only exists because of a massive stack of open-source work:
+- **Winlator** — [brunodev85](https://github.com/brunodev85/winlator)
+- **Winlator Bionic** — [Pipetto-crypto](https://github.com/Pipetto-crypto/winlator)
+- **Winlator Ludashi** — [StevenMXZ](https://github.com/StevenMXZ/Winlator-Ludashi)
+- **Arm ASR** — [Arm Limited](https://github.com/arm/accuracy-super-resolution-generic-library)
+- **Wine** — [WineHQ](https://www.winehq.org/)
+- **Box86 / Box64** — [ptitSeb](https://github.com/ptitSeb)
+- **FEX-Emu** — [FEX-Emu Team](https://github.com/FEX-Emu/FEX)
+- **Mesa (Turnip / Zink / VirGL)** — [Mesa3D](https://www.mesa3d.org) & [Danylo Piliaiev](https://blogs.igalia.com/dpiliaiev/)
