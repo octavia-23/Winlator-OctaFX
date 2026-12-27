@@ -322,8 +322,7 @@ void DisplayX::networkThreadLoop() {
                             presentRequest->clientFd = events[i].data.fd;
                             presentRequest->window = swapchain->window;
                             presentRequest->swapchainId = id;
-                            
-                            presentRequests.push(std::move(presentRequest));
+                            enqueuePresent(std::move(presentRequest));
                             if (xServer->isShowFPS.load(std::memory_order_relaxed))
                                 env->CallVoidMethod(xServer->xserverDisplayActivity, cache->updateFrameRating, swapchain->window->windowObj);
                             if (!presentRR) presentLock.notify();
@@ -449,8 +448,13 @@ void DisplayX::onCommitCallback(void *context, ASurfaceTransactionStats *stats) 
 void DisplayX::onCompleteCallback(void *context, ASurfaceTransactionStats *stats) {
     std::unique_ptr<OnCompleteContext> completeContext(static_cast<OnCompleteContext *>(context));
     
+    if (completeContext->stats) {
+        const int fd = pfnASurfaceTransactionStatsGetPresentFenceFd
+                ? pfnASurfaceTransactionStatsGetPresentFenceFd(stats) : -1;
+        completeContext->stats->completed(fd, completeContext->synthetic);
+    }
     for (auto &request : completeContext->requests) {
-        if (request->presentId >= 0) {
+        if (request->clientFd >= 0 && request->presentId != UINT64_MAX) {
             int requestCode = 4;
             write(request->clientFd, &requestCode, 4);
             write(request->clientFd, &request->swapchainId, 1);
@@ -511,6 +515,8 @@ void DisplayX::releaseFrameGenBuffers() {
 
 void DisplayX::presentThreadLoop() {
     ASurfaceTransaction *presentTransaction = pfnASurfaceTransactionCreate();
+    // Keep synthetic submissions separate from pending native window updates.
+    ASurfaceTransaction *syntheticTransaction = pfnASurfaceTransactionCreate();
     
     if (isPerformanceHintAPIAvailable() && perfMode) {
         performanceHintManager = pfnAPerformanceHintGetManager();
@@ -589,15 +595,30 @@ void DisplayX::presentThreadLoop() {
                         AHardwareBuffer *interBuffer = frameGenBuffers[frameGenBufferIdx];
                         frameGenBufferIdx = (frameGenBufferIdx + 1) % 2;
 
+                        const auto genStart = std::chrono::steady_clock::now();
                         bool genOk = effectComposer->generateFrame(prevFrameGenDrawable, drawable, interBuffer);
                         auto genDoneTime = std::chrono::steady_clock::now();
 
+                        auto stats = presentRequest->stats;
+                        bool sent = false;
                         if (genOk) {
                             // Present synthetic buffer only if finished before midpoint deadline and no newer request is queued
-                            if (genDoneTime < nativeDeadline && presentRequests.empty()) {
-                                pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, interBuffer, -1);
-                                pfnASurfaceTransactionSetBufferTransparency(presentTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-                                pfnASurfaceTransactionApply(presentTransaction);
+                            bool canPresent = false;
+                            if (genDoneTime < nativeDeadline) {
+                                auto queueLock = presentLock.lock();
+                                canPresent = !stopped && presentRequests.empty();
+                            }
+                            if (canPresent) {
+                                pfnASurfaceTransactionSetBuffer(syntheticTransaction, window->control, interBuffer, -1);
+                                pfnASurfaceTransactionSetBufferTransparency(syntheticTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                                if (stats) {
+                                    auto synthetic = std::make_unique<OnCompleteContext>();
+                                    synthetic->stats = stats;
+                                    synthetic->synthetic = true;
+                                    sent = true;
+                                    pfnASurfaceTransactionSetOnComplete(syntheticTransaction, synthetic.release(), DisplayX::onCompleteCallback);
+                                }
+                                pfnASurfaceTransactionApply(syntheticTransaction);
 
                                 auto remainingWait = nativeDeadline - std::chrono::steady_clock::now();
                                 if (remainingWait > std::chrono::nanoseconds(200000LL)) {
@@ -608,15 +629,17 @@ void DisplayX::presentThreadLoop() {
                                 }
                             }
                             // If genDoneTime >= nativeDeadline: synthetic work exceeded midpoint deadline.
-                            // Dropping the late synthetic frame avoids delaying native frame presentation.
+                            // Skip its submission and any further pacing delay.
                         }
+                        if (stats) stats->recordGeneration(genOk, sent,
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(genDoneTime - genStart).count());
                     } else {
                         lastFrameGenArrivalTime = std::chrono::steady_clock::now();
                     }
                     prevFrameGenDrawable = drawable;
                 }
 
-                if (effectComposer->isSuitableForColorSwap(drawable)) {
+                if (presentRequest->colorReady && drawable->composerTexture) {
                     pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, drawable->composerTexture->dstBuffer, presentRequest->sync_fence);
                 }
                 else {
@@ -624,6 +647,7 @@ void DisplayX::presentThreadLoop() {
                 }
                 
                 pfnASurfaceTransactionSetBufferTransparency(presentTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                if (presentRequest->stats) completeContext->stats = presentRequest->stats;
                 if (drawable->isDisplayX) {
                    completeContext->requests.push_back(std::move(presentRequest));
                 }    
@@ -635,7 +659,8 @@ void DisplayX::presentThreadLoop() {
         }
         
         if (perfMode && pfnASurfaceTransactionSetOnCommit) pfnASurfaceTransactionSetOnCommit(presentTransaction, this, DisplayX::onCommitCallback);
-        if (!completeContext->requests.empty()) pfnASurfaceTransactionSetOnComplete(presentTransaction, completeContext.release(), DisplayX::onCompleteCallback);
+        if (completeContext->stats || !completeContext->requests.empty())
+            pfnASurfaceTransactionSetOnComplete(presentTransaction, completeContext.release(), DisplayX::onCompleteCallback);
         pfnASurfaceTransactionApply(presentTransaction);
 
         // Phase 7: Report actual measured work duration (excluding pacing sleep) to Android Performance Hint API
@@ -646,6 +671,8 @@ void DisplayX::presentThreadLoop() {
         }
     }
     
+    pfnASurfaceTransactionDelete(syntheticTransaction);
+    pfnASurfaceTransactionDelete(presentTransaction);
     if (isPerformanceHintAPIAvailable() && performanceHintSession) {
         pfnAPerformanceHintCloseSession(performanceHintSession);
     }
@@ -756,23 +783,35 @@ void DisplayX::queueEvent(std::function<void()> func) {
     eventLock.notify();
 }
 
+// Called with presentLock held. Count requests once here, independently of
+// Java window-content notifications which can describe the same update.
+void DisplayX::enqueuePresent(std::unique_ptr<PresentRequest> request) {
+    if (xServer->isShowFPS.load(std::memory_order_relaxed)) {
+        auto stats = std::atomic_load(&monitoredWindow);
+        if (stats && stats->windowId == request->window->id) {
+            ++stats->received;
+            request->stats = std::move(stats);
+        }
+    }
+    presentRequests.push(std::move(request));
+}
+
 void DisplayX::requestWindowUpdate(Window *window) {
     auto lock = presentLock.lock();
     
     if (!window || window->isHidden()) return;
     auto drawable = window->drawable.get();
     
-    if (effectComposer->isSuitableForColorSwap(drawable))
-        effectComposer->apply(drawable);
-        
     auto presentRequest = std::make_unique<PresentRequest>();
     presentRequest->drawable = window->hasExternalContents() ? window->externalContent : drawable;
+    presentRequest->colorReady = presentRequest->drawable == drawable &&
+            effectComposer->isSuitableForColorSwap(drawable) && effectComposer->apply(drawable);
     presentRequest->sync_fence = -1;
     presentRequest->presentId = -1;
     presentRequest->clientFd = -1;
     presentRequest->window = window;
     
-    presentRequests.push(std::move(presentRequest));
+    enqueuePresent(std::move(presentRequest));
     if (!presentRR) presentLock.notify();
 }
 

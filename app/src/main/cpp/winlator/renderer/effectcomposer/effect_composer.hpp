@@ -118,6 +118,13 @@ class EffectComposer {
         VkDevice device = VK_NULL_HANDLE;
         VkQueue queue = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        // Protected by executionMutex. An unsignaled fence alone does not
+        // imply a submission, e.g. after a failed vkQueueSubmit.
+        bool submissionPending = false;
+        bool cleanupRequested = false;
+        bool waitForSubmission(uint64_t timeoutNs);
+        bool submitRecorded(const VkSubmitInfo &info);
+        void clearIdleImages();
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
@@ -140,9 +147,9 @@ class EffectComposer {
         VulkanTable dispatchTable;
         
         bool colorSwapEnabled = false;
-        int frameGenMode = FRAME_GEN_OFF;
+        std::atomic<int> frameGenMode{FRAME_GEN_OFF};
         std::unique_ptr<NPUFrameInterpolator> npuInterpolator;
-        bool initialized = false;
+        std::atomic_bool initialized{false};
         std::atomic_bool isOperationPending{false};
         std::mutex executionMutex;
         
@@ -162,7 +169,7 @@ class EffectComposer {
         VkResult createComposerTexture(Drawable *drawable);
         void destroyComposerTexture(Drawable *drawable);
         void init();
-        void apply(Drawable *drawable);
+        bool apply(Drawable *drawable);
         void setColorSwapEnabled(bool enabled);
         bool isColorSwapEnabled();
         void setFrameGenEnabled(bool enabled);

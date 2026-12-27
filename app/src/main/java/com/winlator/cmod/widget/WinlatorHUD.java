@@ -209,6 +209,7 @@ public class WinlatorHUD extends View {
     private final AtomicInteger frameAccum = new AtomicInteger(0);
     private long lastFpsNs = 0;
     private float snapFps = 0;
+    private boolean resetPresentation = true;
 
     private int snapGpu = -1, snapCpu = -1, snapCpuTemp = -1, snapMw = -1;
     private int snapTmp = -1, snapPct = -1, snapRam = -1;
@@ -300,10 +301,10 @@ public class WinlatorHUD extends View {
         wInnerSpace = pVal.measureText(" ");
 
         wVal100pct = pVal.measureText("100%");
-        wValCpuTemp = pVal.measureText("150°C");
+        wValCpuTemp = pVal.measureText("150Ãƒâ€šÃ‚Â°C");
         wValFps = pVal.measureText("9999") + 2f * density;
         wValWatt = pVal.measureText("99.9W");
-        wValTemp = pVal.measureText("150°C");
+        wValTemp = pVal.measureText("150Ãƒâ€šÃ‚Â°C");
         wChg = pChg.measureText(" CHG");
         wChgStandalone = pChg.measureText("CHG");
 
@@ -672,7 +673,7 @@ public class WinlatorHUD extends View {
         snapCpu = usage;
         snapCpuTemp = temp;
         strCpuUsage = usage >= 0 ? usage + "%" : "N/A";
-        strCpuTemp = temp > 0 ? temp + "°C" : "N/A";
+        strCpuTemp = temp > 0 ? temp + "Ãƒâ€šÃ‚Â°C" : "N/A";
         wDynCpuUsage = pVal.measureText(strCpuUsage);
         wDynCpuTemp = pVal.measureText(strCpuTemp);
     }
@@ -733,7 +734,7 @@ public class WinlatorHUD extends View {
             int tempC = rawTemp > 0 ? Math.round(rawTemp / 10f) : -1;
             if (tempC != snapTmp) {
                 snapTmp = tempC;
-                strTmp = tempC > 0 ? tempC + "°C" : "N/A";
+                strTmp = tempC > 0 ? tempC + "Ãƒâ€šÃ‚Â°C" : "N/A";
                 wDynTmp = pVal.measureText(strTmp);
             }
 
@@ -809,7 +810,11 @@ public class WinlatorHUD extends View {
 
     private void snapshot() {
         long now = System.nanoTime();
-        if (lastFpsNs == 0) lastFpsNs = now;
+        if (lastFpsNs == 0) {
+            lastFpsNs = now;
+            resetPresentation = true;
+            frameAccum.set(0);
+        }
         long dt = now - lastFpsNs;
         if (dt < 350_000_000L) return;
 
@@ -817,32 +822,23 @@ public class WinlatorHUD extends View {
         snapFps = frames * 1_000_000_000f / dt;
         lastFpsNs = now;
 
-        int fgMode = 0;
-        try {
-            Context ctx = getContext();
-            if (ctx instanceof XServerDisplayActivity) {
-                XServerDisplayActivity act = (XServerDisplayActivity) ctx;
-                XServerRendererView rv = act.getXServerView();
-                if (rv instanceof XServerView && act.getXServer() != null && act.getXServer().isDisplayX()) {
-                    fgMode = ((XServerView) rv).nativeGetFrameGenMode();
-                }
+        String value = String.format(Locale.US, "%.0f", snapFps);
+        if (getContext() instanceof XServerDisplayActivity) {
+            XServerDisplayActivity act = (XServerDisplayActivity) getContext();
+            XServerRendererView rv = act.getXServerView();
+            if (rv instanceof XServerView && act.getXServer() != null && act.getXServer().isDisplayX()) {
+                XServerView view = (XServerView) rv;
+                long[] sample = view.nativeSamplePresentation(act.getFrameRatingWindowId(), resetPresentation || dt > 2_000_000_000L);
+                resetPresentation = false;
+                value = FrameRateText.format(dt, view.nativeGetFrameGenMode(), sample);
             }
-        } catch (Throwable ignored) {}
-
-        float displayedFps = (fgMode > 0) ? (snapFps * 2f) : snapFps;
-        String value;
-        if (fgMode == 2) {
-            value = String.format(Locale.US, "%.0f [NEON SIMD 2X]", displayedFps);
-        } else if (fgMode == 1) {
-            value = String.format(Locale.US, "%.0f [GPU Compute 2X]", displayedFps);
-        } else {
-            value = String.format(Locale.US, "%.0f", snapFps);
         }
 
         if (!value.equals(strFps)) {
             strFps = value;
+            float previousWidth = wDynFps;
             wDynFps = pVal.measureText(strFps);
-            if (wDynFps > wValFps) requestRelayout();
+            if (Math.max(wValFps, previousWidth) != Math.max(wValFps, wDynFps)) requestRelayout();
         }
     }
 

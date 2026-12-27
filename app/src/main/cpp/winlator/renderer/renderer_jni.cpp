@@ -713,4 +713,21 @@ Java_com_winlator_cmod_widget_XServerView_nativeGetFrameGenMode(JNIEnv *env, jcl
     return effectComposer.getFrameGenMode();
 }
 
-
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_winlator_cmod_widget_XServerView_nativeSamplePresentation(JNIEnv *env, jobject, jint windowId, jboolean reset) {
+    auto stats = std::atomic_load(&displayX.monitoredWindow);
+    if (reset || !stats || stats->windowId != windowId) {
+        std::atomic_store(&displayX.monitoredWindow, std::make_shared<PresentationStats>(windowId));
+        return nullptr; // First interval is only a baseline.
+    }
+    auto sample = stats->drain();
+    const jlong values[] = {
+        sample.available ? sample.native : -1, sample.available ? sample.synthetic : -1,
+        sample.attempts, sample.generationNs,
+        sample.generated, sample.submitted, stats->rejected.exchange(0), stats->received.exchange(0)
+    };
+    constexpr auto count = sizeof(values) / sizeof(values[0]);
+    auto result = env->NewLongArray(count);
+    if (result) env->SetLongArrayRegion(result, 0, count, values);
+    return result;
+}

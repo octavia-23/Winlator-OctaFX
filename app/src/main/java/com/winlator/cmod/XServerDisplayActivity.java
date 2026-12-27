@@ -197,7 +197,11 @@ public class XServerDisplayActivity extends AppCompatActivity {
     private short taskAffinityMask = 0;
     private short taskAffinityMaskWoW64 = 0;
     private String wineCpuTopologyValue = "";
-    private int frameRatingWindowId = -1;
+    private volatile int frameRatingWindowId = -1;
+
+    public int getFrameRatingWindowId() {
+        return frameRatingWindowId;
+    }
 
     private int activeRendererWindowId = -1;
     private String lastRendererName = null;

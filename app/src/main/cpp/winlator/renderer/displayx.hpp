@@ -17,6 +17,7 @@
 #include "window.hpp"
 #include "effect_composer.hpp"
 #include "cursor.hpp"
+#include "presentation_stats.hpp"
 
 class DisplayX {
     private:
@@ -48,6 +49,8 @@ class DisplayX {
         };
         
         struct PresentRequest {
+            bool colorReady = false;
+            std::shared_ptr<PresentationStats> stats;
             Drawable *drawable;
             int sync_fence;
             uint64_t presentId;
@@ -56,6 +59,8 @@ class DisplayX {
             Window *window;
         };
         
+        void enqueuePresent(std::unique_ptr<PresentRequest> request);
+
         class PresentQueue {
             private:
                 std::queue<std::unique_ptr<PresentRequest>> mQueue;
@@ -67,6 +72,7 @@ class DisplayX {
                         return;
                         
                     if (mSet.count(request->window)) {
+                        if (request->stats) ++request->stats->rejected;
                         if (request->sync_fence >= 0)
                             close(request->sync_fence);
                             
@@ -100,6 +106,8 @@ class DisplayX {
         };
         
         struct OnCompleteContext {
+            std::shared_ptr<PresentationStats> stats;
+            bool synthetic = false;
             std::vector<std::unique_ptr<PresentRequest>> requests;
         };
         
@@ -172,6 +180,7 @@ class DisplayX {
         void restoreControlState();
         
     public:
+        std::shared_ptr<PresentationStats> monitoredWindow;
         WindowManager *windowManager;
         CursorManager *cursorManager;
         JNIXServer *xServer;

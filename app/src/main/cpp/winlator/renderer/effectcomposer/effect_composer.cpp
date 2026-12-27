@@ -61,9 +61,12 @@ void EffectComposer::handleDeviceLoss() {
 }
 
 void EffectComposer::cleanup() {
+    std::lock_guard<std::mutex> lock(executionMutex);
     if (device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device);
-        cleanupAHBImages();
+        const VkResult idle = vkDeviceWaitIdle(device);
+        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) return;
+        submissionPending = false;
+        clearIdleImages();
 
         if (frameGenSampler != VK_NULL_HANDLE) {
             vkDestroySampler(device, frameGenSampler, nullptr);
@@ -159,20 +162,8 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
     std::lock_guard<std::mutex> lock(executionMutex);
     isOperationPending = true;
 
-    // 1. Wait for any previous in-flight GPU operation to finish before touching resources or fences
-    VkResult fenceRes = vkWaitForFences(device, 1, &fence, VK_TRUE, 50000000ULL);
-    if (fenceRes != VK_SUCCESS) {
-        if (fenceRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
+    if (!waitForSubmission(0)) {
         isOperationPending = false;
-        printf("FrameGen: initial vkWaitForFences failed: %d", fenceRes);
-        return false;
-    }
-
-    VkResult resetFenceRes = vkResetFences(device, 1, &fence);
-    if (resetFenceRes != VK_SUCCESS) {
-        if (resetFenceRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        isOperationPending = false;
-        printf("FrameGen: vkResetFences failed: %d", resetFenceRes);
         return false;
     }
 
@@ -180,6 +171,21 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
     int height = currDrawable->height;
 
     // 2. Safe resource query/import now that GPU is guaranteed not using them
+    if (prevDrawable->ahb == outputBuffer || currDrawable->ahb == outputBuffer) {
+        isOperationPending = false;
+        return false;
+    }
+    // Reserve space for all missing bindings before taking cache pointers.
+    size_t missing = !ahbImages.count(prevDrawable->ahb) + !ahbImages.count(outputBuffer);
+    if (prevDrawable->ahb != currDrawable->ahb && !ahbImages.count(currDrawable->ahb)) ++missing;
+    for (auto it = ahbImages.begin(); ahbImages.size() + missing > 8; ) {
+        if (it->first == prevDrawable->ahb || it->first == currDrawable->ahb || it->first == outputBuffer) {
+            ++it;
+        } else {
+            destroyAHBImage(it->second);
+            it = ahbImages.erase(it);
+        }
+    }
     VulkanAHBImage *prevImg = getOrCreateAHBImage(prevDrawable->ahb, width, height, VK_IMAGE_USAGE_SAMPLED_BIT);
     VulkanAHBImage *currImg = getOrCreateAHBImage(currDrawable->ahb, width, height, VK_IMAGE_USAGE_SAMPLED_BIT);
     VulkanAHBImage *outImg = getOrCreateAHBImage(outputBuffer, width, height, VK_IMAGE_USAGE_STORAGE_BIT);
@@ -271,12 +277,9 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
         barriers[barrierCount].image = prevImg->image;
         barriers[barrierCount].subresourceRange = subresourceRange;
         barrierCount++;
-        prevImg->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        prevImg->currentStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        prevImg->currentAccess = VK_ACCESS_SHADER_READ_BIT;
     }
 
-    if (currImg->currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    if (currImg != prevImg && currImg->currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         barriers[barrierCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barriers[barrierCount].srcAccessMask = currImg->currentAccess;
         barriers[barrierCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -287,9 +290,6 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
         barriers[barrierCount].image = currImg->image;
         barriers[barrierCount].subresourceRange = subresourceRange;
         barrierCount++;
-        currImg->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        currImg->currentStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        currImg->currentAccess = VK_ACCESS_SHADER_READ_BIT;
     }
 
     if (outImg->currentLayout != VK_IMAGE_LAYOUT_GENERAL) {
@@ -303,9 +303,6 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
         barriers[barrierCount].image = outImg->image;
         barriers[barrierCount].subresourceRange = subresourceRange;
         barrierCount++;
-        outImg->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
-        outImg->currentStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        outImg->currentAccess = VK_ACCESS_SHADER_WRITE_BIT;
     }
 
     if (barrierCount > 0) {
@@ -344,7 +341,6 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &postBarrier);
-    outImg->currentAccess = VK_ACCESS_MEMORY_READ_BIT;
 
     VkResult cmdEndRes = vkEndCommandBuffer(commandBuffer);
     if (cmdEndRes != VK_SUCCESS) {
@@ -360,23 +356,22 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &commandBuffer;
 
-    VkResult submitRes = vkQueueSubmit(queue, 1, &submitInfo, fence);
-    if (submitRes != VK_SUCCESS) {
-        if (submitRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
+    if (!submitRecorded(submitInfo)) {
         isOperationPending = false;
-        printf("FrameGen: vkQueueSubmit failed: %d", submitRes);
         return false;
     }
-
-    // 7. Explicit completion wait with timeout and device-loss handling
-    VkResult waitRes = vkWaitForFences(device, 1, &fence, VK_TRUE, 50000000ULL);
+    // Only submitted barriers affect the next command buffer.
+    for (auto *input : {prevImg, currImg}) {
+        input->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        input->currentStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        input->currentAccess = VK_ACCESS_SHADER_READ_BIT;
+    }
+    outImg->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    outImg->currentStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    outImg->currentAccess = VK_ACCESS_MEMORY_READ_BIT;
+    const bool complete = waitForSubmission(50000000ULL);
     isOperationPending = false;
-    if (waitRes != VK_SUCCESS) {
-        if (waitRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        printf("FrameGen: final vkWaitForFences failed or timed out: %d", waitRes);
-        return false;
-    }
-    return true;
+    return complete;
 }
 
 bool EffectComposer::generateFrame(Drawable *prevDrawable, Drawable *currDrawable, AHardwareBuffer *outputBuffer) {
@@ -458,11 +453,10 @@ VkResult EffectComposer::pickPhysicalDevice() {
 static uint32_t findQueueIndex(VkPhysicalDevice physicalDevice) {
     uint32_t queueFamilyCount;
     std::vector<VkQueueFamilyProperties> queueFamilyProps;
-    VkResult result;
 
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
     if (queueFamilyCount == 0) {
-        printf("Failed to query queue family properties, result %d", result);
+        printf("Failed to query queue family properties");
         return UINT32_MAX;
     }
     
@@ -965,10 +959,43 @@ void EffectComposer::destroyAHBImage(VulkanAHBImage &entry) {
     }
 }
 
-void EffectComposer::cleanupAHBImages() {
-    if (device != VK_NULL_HANDLE && fence != VK_NULL_HANDLE) {
-        vkWaitForFences(device, 1, &fence, VK_TRUE, 50000000ULL);
+bool EffectComposer::submitRecorded(const VkSubmitInfo &info) {
+    // No fallible preparation between resetting the fence and submitting.
+    VkResult result = vkResetFences(device, 1, &fence);
+    if (result == VK_SUCCESS) result = vkQueueSubmit(queue, 1, &info, fence);
+    if (result != VK_SUCCESS) {
+        if (result == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
+        printf("EffectComposer: reset or submit failed: %d", result);
+        return false;
     }
+    submissionPending = true;
+    return true;
+}
+
+bool EffectComposer::waitForSubmission(uint64_t timeoutNs) {
+    if (submissionPending) {
+        const VkResult result = vkWaitForFences(device, 1, &fence, VK_TRUE, timeoutNs);
+        if (result != VK_SUCCESS) {
+            if (result == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
+            if (timeoutNs || result != VK_TIMEOUT)
+                printf("EffectComposer: submission wait failed: %d", result);
+            return false;
+        }
+        submissionPending = false;
+    }
+    if (cleanupRequested) clearIdleImages();
+    return true;
+}
+
+void EffectComposer::cleanupAHBImages() {
+    std::lock_guard<std::mutex> lock(executionMutex);
+    cleanupRequested = true;
+    // A timeout defers destruction until completion or device shutdown.
+    waitForSubmission(0);
+}
+
+void EffectComposer::clearIdleImages() {
+    cleanupRequested = false;
     for (auto &pair : ahbImages) {
         destroyAHBImage(pair.second);
     }
@@ -986,7 +1013,7 @@ VkResult EffectComposer::createComposerTexture(Drawable *drawable) {
 
     res = AHardwareBuffer_allocate(&outDesc, &drawable->composerTexture->dstBuffer);
     if (res != 0) {
-        printf("Failed to allocate destination AHardwareBuffer, result %d\n", result);
+        printf("Failed to allocate destination AHardwareBuffer, result %d\n", res);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
@@ -1349,19 +1376,16 @@ void EffectComposer::swapColors(Drawable *drawable) {
     
 }
 
-void EffectComposer::apply(Drawable *drawable) {
-    if (!initialized || !device || !commandBuffer || !queue || !fence) return;
-    if (!drawable) return;
+bool EffectComposer::apply(Drawable *drawable) {
+    if (!initialized || !device || !commandBuffer || !queue || !fence) return false;
+    if (!drawable) return false;
 
     std::lock_guard<std::mutex> lock(executionMutex);
     isOperationPending = true;
 
-    VkResult waitRes = vkWaitForFences(device, 1, &fence, VK_TRUE, 50000000ULL);
-    if (waitRes != VK_SUCCESS) {
-        if (waitRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        printf("apply: initial vkWaitForFences failed: %d", waitRes);
+    if (!waitForSubmission(0)) {
         isOperationPending = false;
-        return;
+        return false;
     }
 
     if (!drawable->composerTexture) {
@@ -1370,7 +1394,7 @@ void EffectComposer::apply(Drawable *drawable) {
             printf("Failed to create composer texture, result %d", result);
             destroyComposerTexture(drawable);
             isOperationPending = false;
-            return;
+            return false;
         }
         drawable->composerTexture->sizeChanged = false;
     }
@@ -1381,17 +1405,9 @@ void EffectComposer::apply(Drawable *drawable) {
             printf("Failed to resize composer texture, result %d", result);
             destroyComposerTexture(drawable);
             isOperationPending = false;
-            return;
+            return false;
         }
         drawable->composerTexture->sizeChanged = false;
-    }
-
-    VkResult resetRes = vkResetFences(device, 1, &fence);
-    if (resetRes != VK_SUCCESS) {
-        if (resetRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        printf("apply: vkResetFences failed: %d", resetRes);
-        isOperationPending = false;
-        return;
     }
 
     VkResult cmdResetRes = vkResetCommandBuffer(commandBuffer, 0);
@@ -1399,7 +1415,7 @@ void EffectComposer::apply(Drawable *drawable) {
         if (cmdResetRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
         printf("apply: vkResetCommandBuffer failed: %d", cmdResetRes);
         isOperationPending = false;
-        return;
+        return false;
     }
 
     VkCommandBufferBeginInfo beginInfo{};
@@ -1413,17 +1429,17 @@ void EffectComposer::apply(Drawable *drawable) {
         if (cmdBeginRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
         printf("apply: vkBeginCommandBuffer failed: %d", cmdBeginRes);
         isOperationPending = false;
-        return;
+        return false;
     }
 
-    if (isSuitableForColorSwap(drawable)) swapColors(drawable);
+    swapColors(drawable);
 
     VkResult cmdEndRes = vkEndCommandBuffer(commandBuffer);
     if (cmdEndRes != VK_SUCCESS) {
         if (cmdEndRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
         printf("apply: vkEndCommandBuffer failed: %d", cmdEndRes);
         isOperationPending = false;
-        return;
+        return false;
     }
 
     VkSubmitInfo submitInfo{};
@@ -1437,20 +1453,9 @@ void EffectComposer::apply(Drawable *drawable) {
     submitInfo.signalSemaphoreCount = 0;
     submitInfo.pSignalSemaphores = nullptr;
 
-    VkResult submitRes = vkQueueSubmit(queue, 1, &submitInfo, fence);
-    if (submitRes != VK_SUCCESS) {
-        if (submitRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        printf("apply: vkQueueSubmit failed: %d", submitRes);
-        isOperationPending = false;
-        return;
-    }
-
-    waitRes = vkWaitForFences(device, 1, &fence, VK_TRUE, 50000000ULL);
+    const bool complete = submitRecorded(submitInfo) && waitForSubmission(50000000ULL);
     isOperationPending = false;
-    if (waitRes != VK_SUCCESS) {
-        if (waitRes == VK_ERROR_DEVICE_LOST) handleDeviceLoss();
-        printf("apply: final vkWaitForFences failed or timed out: %d", waitRes);
-    }
+    return complete;
 }
 
 void EffectComposer::init() {

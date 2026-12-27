@@ -415,12 +415,14 @@ void NPUFrameInterpolator::synthesizeFrameSlice(const uint8_t *srcA, int strideA
             }
 #endif
 
+            // Matching searches A at B + v. Sample A at midpoint + v/2
+            // and B at midpoint - v/2, keeping the stored backward flow.
             int halfVx = vx / 2;
             int halfVy = vy / 2;
 
             // Pre-calculate row pointers for moving block row
-            int ay = std::clamp(y - halfVy, 0, height - 1);
-            int by_coord = std::clamp(y + halfVy, 0, height - 1);
+            int ay = std::clamp(y + halfVy, 0, height - 1);
+            int by_coord = std::clamp(y - halfVy, 0, height - 1);
             const uint8_t *rowAy = srcA + ay * (strideA * 4);
             const uint8_t *rowBy = srcB + by_coord * (strideB * 4);
 
@@ -441,8 +443,8 @@ void NPUFrameInterpolator::synthesizeFrameSlice(const uint8_t *srcA, int strideA
                     pA = origA;
                     pB = origB;
                 } else {
-                    int ax = std::clamp(x - halfVx, 0, width - 1);
-                    int bx_coord = std::clamp(x + halfVx, 0, width - 1);
+                    int ax = std::clamp(x + halfVx, 0, width - 1);
+                    int bx_coord = std::clamp(x - halfVx, 0, width - 1);
                     pA = rowAy + ax * 4;
                     pB = rowBy + bx_coord * 4;
                 }

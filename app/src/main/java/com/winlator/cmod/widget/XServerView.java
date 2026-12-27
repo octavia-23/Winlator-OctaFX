@@ -372,4 +372,5 @@ public class XServerView extends XServerRendererView implements SurfaceHolder.Ca
     public native void nativeSetFrameGenMode(int mode);
     @FastNative
     public native int nativeGetFrameGenMode();
+    public native long[] nativeSamplePresentation(int windowId, boolean reset);
 }
