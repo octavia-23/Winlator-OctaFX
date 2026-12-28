@@ -32,6 +32,12 @@ jobs:
           git clone https://github.com/Pipetto-crypto/liblinkernsbypass.git \
             app/src/main/cpp/adrenotools/lib/linkernsbypass
 
+      - name: Clone ZeroFG v1.3.0
+        run: |
+          rm -rf app/src/main/cpp/zerofg
+          git clone --depth 1 --branch v1.3.0 https://github.com/ZeroFGLabs/ZeroFG.git \
+            app/src/main/cpp/zerofg
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -101,38 +107,43 @@ jobs:
           mkdir -p release-output
           APK_FILE=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           echo "Found APK: $APK_FILE"
-          cp "$APK_FILE" release-output/Winlator-OctaFX-v1.2.0.apk
+          cp "$APK_FILE" release-output/Winlator-OctaFX-v1.3.0.apk
           ls -lh release-output/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Winlator-OctaFX-v1.2.0
-          path: release-output/Winlator-OctaFX-v1.2.0.apk
+          name: Winlator-OctaFX-v1.3.0
+          path: release-output/Winlator-OctaFX-v1.3.0.apk
           if-no-files-found: error
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/4.1'
         with:
-          tag_name: v1.2.0-OctaFX
-          name: "Winlator-OctaFX v1.2.0 (Arm Accuracy Super Resolution Integration)"
+          tag_name: v1.3.0-OctaFX
+          name: "Winlator-OctaFX v1.3.0 (Dual-GPU Sustained/Peak Tuning, Pacing & ZeroFG v1.3.0)"
           body: |
-            Winlator-OctaFX v1.2.0 (Arm Accuracy Super Resolution & Advanced Rendering Subsystems):
-            - **Arm Accuracy Super Resolution (ASR) Temporal Engine**:
-              - Integrated Arm ASR generic library core and Vulkan backend compiled with NDK Clang 21 for ARM64.
-              - Prebuilt 16-bit SPIR-V compute shader blobs optimized for Wave32 execution on Snapdragon 8s Gen 3 / Adreno 735.
-              - `ArmASRContext` high-level RAII wrapper managing host-allocated scratch memory (~2.77 MiB) and compute dispatch.
-            - **Controlled 3D Temporal Verification Pipeline**:
-              - High-fidelity 3D procedural G-buffer pipeline generating authentic 32-bit analytic depth (`D32_SFLOAT`), exact per-pixel screen-space motion vectors (`R16G16_SFLOAT`), and Halton subpixel camera jitter.
-              - GPU execution time profiling via Vulkan timestamp query pools (`VkQueryPool`).
-            - **JNI Hardware Telemetry & Benchmarking Bridge**:
-              - Added `nativeProbeArmASR` and `nativeRunArmASRBenchmark` in `VulkanXServerView` supporting both active renderer and headless Vulkan probing.
-            - **Cumulative Core Features**:
-              - Hardware Vulkan Compute Frame Gen & Qualcomm Hexagon QNN HTP lifecycle.
-              - Multi-threaded sub-2.5ms ARM NEON SIMD engine across Kryo cores.
-              - Clean automated signing via GitHub Actions secrets.
-              - DXVK Async default, Turnip Shader Cache Persistence, and Adreno 735 Dynamic GPU Sensor.
-          files: release-output/Winlator-OctaFX-v1.2.0.apk
+            Winlator-OctaFX v1.3.0 — Dual-GPU (Adreno + Mali) sustained/peak performance overhaul, frame pacing fixes, and ZeroFG v1.3.0 integration:
+
+            ### Phase 1 — Sustained/Peak Core & Dual-GPU Safety
+            - **UBWC (Adreno) & AFBC (Mali) FrameGen buffers**: GPU-only `AHardwareBuffer` allocation in Mode 1 (`FRAME_GEN_GPU`); CPU flags are only added in Mode 2 (`FRAME_GEN_NPU` CPU NEON), reallocating cleanly on mode switch.
+            - **Dynamic-thread ADPF (`SUSTAINED` / `PEAK_COOLED`)**: Scans `selfPid` + UID-matched Wine/DXVK/VKD3D/Box64/FEX threads via `/proc/<pid>/task/*/stat`, skips helper processes, updates thread sets in-place on API 34+, replaces hard `setSustainedPerformanceMode(true)` clamping, adds API 33+ `GameManager.setGameState(...)`, and polls 10 s thermal headroom.
+            - **Vendor-safe GPU gating**: `IR3_SHADER_DEBUG=gcm` gated strictly to Adreno (`0x5143`); PanVK/Panfrost/Xclipse double-BCn decode guard (`WRAPPER_EMULATE_BCN=0`, skip `ENABLE_BCN_COMPUTE=1`) while keeping compute BCn + cache for stock `libmali`; non-destructive `MALLOC_ARENA_MAX=2` default.
+            - **Startup cleanup**: Removed unused `libQnnHtp.so` `dlopen`/init in `npu_frame_interpolator.cpp`.
+            - **Box64 / FEX / SoC presets**: Added `BOX64_DYNACACHE`, `BOX64_SSE_FLUSHTO0`, `BOX64_DYNAREC_DIV0`, `BOX64_DYNAREC_BLEEDING_EDGE`, `DYNAREC_PAUSE=3`, `FEX_VOLATILEMETADATA=1`, `FEX_DYNAMICL1CACHE=0`, exposed `FEX_DISKCACHE` (`0` default for bundled FEX 2601), and added Dimensity 9500/8400/8300 SoC mappings.
+
+            ### Phase 2 — Frame Pacing, `setFrameRate` & Thermal Auto-Skip
+            - **Fixed `PresentQueue::push()`**: Replaced newest-frame drop with FIFO + map superseding stale frames while closing superseded `sync_fence` fds and sending completion acks.
+            - **Surface frame-rate hints**: Dynamic `dlsym` for `ASurfaceTransaction_setFrameRate` (API 30+) and `...WithChangeStrategy` (API 31+) with mutex-guarded tracking and cleanup.
+            - **Profile & thermal controls**: Persisted `perfProfile` (`sustained` / `peak`), exposed `nativeSetFrameGenThermalSkip(boolean)` and `nativeGetFrameGenBackendName()`, auto-skips synthetic FrameGen frames on thermal warning in `SUSTAINED` mode (never in `PEAK_COOLED`), added non-destructive `DXVK_CONFIG` / `VKD3D_CONFIG` defaults, and added opt-in `open-framewarp` env wiring *(layer binary not yet bundled)*.
+
+            ### Phase 3 — ZeroFG v1.3.0 & Motion-Compensated Shader Fallback
+            - **ZeroFG v1.3.0 (`kAuto` / `kCompat`)**: Cloned in CI at tag `v1.3.0` and linked with `ZEROFG_PREBUILT_SHADERS=ON` (`C++20`). Upgrades Vulkan instance request to 1.3 (fallback 1.1) and probes sync2, storage-image extended formats, FP16, and subgroups.
+            - **Upgraded fallback shader**: Replaced the 50/50 blend in `lsfg_interpolate.comp` with coarse-to-fine symmetric bidirectional 3×3 luma patch SAD block matching, zero-motion early-out, disocclusion/scene-cut fallback, and `mediump` FP16 math.
+            - Fixed uninitialized `VkResult` in `effect_composer.cpp::findQueueIndex`.
+
+            *Note: Bundled runtime `.tzst` component bumps (FEX-2612.1, DXVK, VKD3D, Proton, Turnip, PulseAudio) and `libVkLayer_open_reflex.so` packaging are planned for a follow-up update.*
+          files: release-output/Winlator-OctaFX-v1.3.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

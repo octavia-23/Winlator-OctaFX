@@ -7,6 +7,7 @@
 #include <queue>
 #include <cmath>
 #include <dlfcn.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <condition_variable>
 #include <android/choreographer.h>
@@ -58,38 +59,45 @@ class DisplayX {
         
         class PresentQueue {
             private:
-                std::queue<std::unique_ptr<PresentRequest>> mQueue;
-                std::unordered_set<Window *> mSet;
+                // FIFO window order + per-window latest request so newer frames replace stale
+                // queued frames instead of being dropped (prevents queue backpressure collapse).
+                std::queue<Window *> mOrder;
+                std::unordered_map<Window *, std::unique_ptr<PresentRequest>> mPending;
 
             public:
-                void push(std::unique_ptr<PresentRequest> request) {
+                std::unique_ptr<PresentRequest> push(std::unique_ptr<PresentRequest> request) {
                     if (!request || !request->window)
-                        return;
-                        
-                    if (mSet.count(request->window)) {
-                        if (request->sync_fence >= 0)
-                            close(request->sync_fence);
-                            
-                        return;
-                    }        
-                    
-                    mSet.insert(request->window);     
-                    mQueue.push(std::move(request));
+                        return nullptr;
+
+                    auto it = mPending.find(request->window);
+                    if (it != mPending.end()) {
+                        auto superseded = std::move(it->second);
+                        it->second = std::move(request);
+                        return superseded;
+                    }
+
+                    Window *win = request->window;
+                    mPending.emplace(win, std::move(request));
+                    mOrder.push(win);
+                    return nullptr;
                 }
 
                 std::unique_ptr<PresentRequest> pop() {
-                    if (mQueue.empty())
-                        return nullptr;
-                    
-                    auto val = std::move(mQueue.front());
-                    mQueue.pop();
-                    
-                    mSet.erase(val->window);
-                    return val;
+                    while (!mOrder.empty()) {
+                        Window *win = mOrder.front();
+                        mOrder.pop();
+                        auto it = mPending.find(win);
+                        if (it != mPending.end()) {
+                            auto val = std::move(it->second);
+                            mPending.erase(it);
+                            return val;
+                        }
+                    }
+                    return nullptr;
                 }
 
                 bool empty() const {
-                    return mQueue.empty();
+                    return mPending.empty();
                 }
         };
         
@@ -135,6 +143,9 @@ class DisplayX {
         std::atomic_bool presentRR{true};
         std::atomic_bool backPressure{false};
         std::atomic_bool precisePresentation{false};
+        std::atomic_bool frameGenThermalSkip{false};
+        std::mutex frameRateMutex;
+        std::unordered_map<ASurfaceControl *, float> appliedFrameRates;
         
         bool requestUpdate = false;
         
@@ -147,11 +158,12 @@ class DisplayX {
         int frameGenBufferIdx = 0;
         int frameGenBufferWidth = 0;
         int frameGenBufferHeight = 0;
+        bool frameGenBuffersCpuAccessible = false;
         Drawable *prevFrameGenDrawable = nullptr;
         std::chrono::steady_clock::time_point lastFrameGenArrivalTime;
         int64_t smoothedFrameIntervalNs = 16666667LL;
 
-        void ensureFrameGenBuffers(int width, int height);
+        void ensureFrameGenBuffers(int width, int height, bool needsCpuAccess);
         void releaseFrameGenBuffers();
         
         void eventThreadLoop();
@@ -161,6 +173,8 @@ class DisplayX {
         static void onVsyncCallback(const AChoreographerFrameCallbackData* callbackData, void* data);
         static void onCommitCallback(void *context, ASurfaceTransactionStats *stats);
         static void onCompleteCallback(void *context, ASurfaceTransactionStats *stats);
+        static void sendCompleteAck(const std::unique_ptr<PresentRequest> &request);
+        void applyFrameRateHint(ASurfaceTransaction *transaction, ASurfaceControl *control, float hz);
         int64_t getCurrentTimeNanos();
         bool isPerformanceHintAPIAvailable();
         
@@ -207,4 +221,5 @@ class DisplayX {
         void setPresentRR(bool presentRR);
         void setBackPressure(bool backPressure);
         void setPrecisePresentation(bool precisePresentation);
+        void setFrameGenThermalSkip(bool skip);
 };

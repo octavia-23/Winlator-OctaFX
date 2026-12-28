@@ -37,6 +37,8 @@ public class FEXCorePresetManager {
             envVars.put("FEX_HALFBARRIERTSOENABLED", "1");
             envVars.put("FEX_X87REDUCEDPRECISION", "0");
             envVars.put("FEX_MULTIBLOCK", "0");
+            envVars.put("FEX_VOLATILEMETADATA", "1");
+            envVars.put("FEX_DYNAMICL1CACHE", "0");
         }
         else if (id.equals(FEXCorePreset.COMPATIBILITY)) {
             envVars.put("FEX_TSOENABLED", "1");
@@ -45,6 +47,8 @@ public class FEXCorePresetManager {
             envVars.put("FEX_HALFBARRIERTSOENABLED", "1");
             envVars.put("FEX_X87REDUCEDPRECISION", "0");
             envVars.put("FEX_MULTIBLOCK", "1");
+            envVars.put("FEX_VOLATILEMETADATA", "1");
+            envVars.put("FEX_DYNAMICL1CACHE", "0");
         }
         else if (id.equals(FEXCorePreset.INTERMEDIATE)) {
             envVars.put("FEX_TSOENABLED", "1");
@@ -53,6 +57,8 @@ public class FEXCorePresetManager {
             envVars.put("FEX_HALFBARRIERTSOENABLED", "1");
             envVars.put("FEX_X87REDUCEDPRECISION", "1");
             envVars.put("FEX_MULTIBLOCK", "1");
+            envVars.put("FEX_VOLATILEMETADATA", "1");
+            envVars.put("FEX_DYNAMICL1CACHE", "0");
         }
         else if (id.equals(FEXCorePreset.PERFORMANCE)) {
             envVars.put("FEX_TSOENABLED", "0");
@@ -61,7 +67,8 @@ public class FEXCorePresetManager {
             envVars.put("FEX_HALFBARRIERTSOENABLED", "0");
             envVars.put("FEX_X87REDUCEDPRECISION", "1");
             envVars.put("FEX_MULTIBLOCK", "1");
-            envVars.put("FEX_DYNAMICL1CACHE", "1");
+            envVars.put("FEX_VOLATILEMETADATA", "1");
+            envVars.put("FEX_DYNAMICL1CACHE", "0");
             envVars.put("FEX_DISABLEL2CACHE", "0");
         }
         else if (id.startsWith(FEXCorePreset.CUSTOM)) {

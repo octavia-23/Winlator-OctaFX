@@ -10,28 +10,92 @@ layout (binding = 0) uniform sampler2D uPrevFrame;
 layout (binding = 1) uniform sampler2D uCurrFrame;
 layout (binding = 2, rgba8) uniform writeonly image2D uOutFrame;
 
+// Fast FP16-friendly luma helper (2x ALU throughput on Mali Valhall/5th Gen).
+mediump float luma(mediump vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Symmetric 3x3 patch SAD around baseUV with half-vector offset (in UV units).
+mediump float patchSad(vec2 baseUV, vec2 deltaUV, vec2 texel) {
+    vec2 uvP = clamp(baseUV - deltaUV, texel * 0.5, vec2(1.0) - texel * 0.5);
+    vec2 uvC = clamp(baseUV + deltaUV, texel * 0.5, vec2(1.0) - texel * 0.5);
+    mediump float sad = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec2 o = vec2(float(dx), float(dy)) * texel * 2.0;
+            mediump float lp = luma(texture(uPrevFrame, clamp(uvP + o, texel * 0.5, vec2(1.0) - texel * 0.5)).rgb);
+            mediump float lc = luma(texture(uCurrFrame, clamp(uvC + o, texel * 0.5, vec2(1.0) - texel * 0.5)).rgb);
+            sad += abs(lp - lc);
+        }
+    }
+    return sad;
+}
+
 void main() {
     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= registers.width || coord.y >= registers.height) {
         return;
     }
 
-    vec4 prevColor = texelFetch(uPrevFrame, coord, 0);
-    vec4 currColor = texelFetch(uCurrFrame, coord, 0);
+    vec2 size = vec2(float(registers.width), float(registers.height));
+    vec2 texel = 1.0 / size;
+    vec2 uv = (vec2(coord) + 0.5) * texel;
 
-    // Functional bidirectional frame interpolation:
-    // Computes intermediate frame between previous and current frames.
-    // Static UI / HUD elements (crosshairs, text, health bars) with minimal
-    // inter-frame variance are preserved sharply without ghosting or blurring.
-    vec3 diff = abs(prevColor.rgb - currColor.rgb);
-    float lumaDiff = dot(diff, vec3(0.299, 0.587, 0.114));
+    mediump vec4 prevColor = texture(uPrevFrame, uv);
+    mediump vec4 currColor = texture(uCurrFrame, uv);
 
-    vec4 interpolated;
-    if (lumaDiff < 0.03) {
-        interpolated = currColor;
-    } else {
-        interpolated = vec4(mix(prevColor.rgb, currColor.rgb, 0.5), 1.0);
+    // Zero-motion baseline: early-out keeps static HUD, crosshairs, and text razor sharp.
+    mediump float zeroPixelDiff = abs(luma(prevColor.rgb) - luma(currColor.rgb));
+    if (zeroPixelDiff < 0.02) {
+        imageStore(uOutFrame, coord, currColor);
+        return;
     }
 
-    imageStore(uOutFrame, coord, interpolated);
+    mediump float bestSad = patchSad(uv, vec2(0.0), texel);
+    vec2 bestOffset = vec2(0.0);
+
+    // Coarse bidirectional search (half-vector in pixel units: +/- 12 px step 4).
+    if (bestSad > 0.18) {
+        for (int sy = -3; sy <= 3; sy++) {
+            for (int sx = -3; sx <= 3; sx++) {
+                if (sx == 0 && sy == 0) continue;
+                vec2 candidate = vec2(float(sx * 4), float(sy * 4)) * texel;
+                mediump float s = patchSad(uv, candidate, texel);
+                if (s < bestSad) {
+                    bestSad = s;
+                    bestOffset = candidate;
+                }
+            }
+        }
+
+        // Fine refinement around best coarse half-vector (+/- 2 px step 1).
+        vec2 coarseBase = bestOffset;
+        for (int fy = -2; fy <= 2; fy++) {
+            for (int fx = -2; fx <= 2; fx++) {
+                if (fx == 0 && fy == 0) continue;
+                vec2 candidate = coarseBase + vec2(float(fx), float(fy)) * texel;
+                mediump float s = patchSad(uv, candidate, texel);
+                if (s < bestSad) {
+                    bestSad = s;
+                    bestOffset = candidate;
+                }
+            }
+        }
+    }
+
+    // Disocclusion / scene-cut guard: fall back cleanly to the current real frame
+    // instead of introducing heavy ghosting or tearing when no motion vector fits.
+    if (bestSad > 1.35) {
+        imageStore(uOutFrame, coord, currColor);
+        return;
+    }
+
+    vec2 uvPrev = clamp(uv - bestOffset, texel * 0.5, vec2(1.0) - texel * 0.5);
+    vec2 uvCurr = clamp(uv + bestOffset, texel * 0.5, vec2(1.0) - texel * 0.5);
+    mediump vec3 warpedPrev = texture(uPrevFrame, uvPrev).rgb;
+    mediump vec3 warpedCurr = texture(uCurrFrame, uvCurr).rgb;
+    mediump float conf = clamp(1.0 - (bestSad / 1.35), 0.0, 1.0);
+    mediump vec3 midColor = mix(currColor.rgb, mix(warpedPrev, warpedCurr, 0.5), conf);
+
+    imageStore(uOutFrame, coord, vec4(midColor, 1.0));
 }

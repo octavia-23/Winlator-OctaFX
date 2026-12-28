@@ -47,22 +47,17 @@ NPUFrameInterpolator::~NPUFrameInterpolator() {
 bool NPUFrameInterpolator::init() {
     if (m_initialized) return m_available;
 
-    NPU_LOGI("Initializing Qualcomm Hexagon / NEON Frame Gen Engine...");
+    NPU_LOGI("Initializing NEON SIMD Frame Gen Engine...");
 
     if (!m_threadPool) {
         m_threadPool = std::make_unique<FrameGenThreadPool>(3);
     }
 
-    if (initQnnHtp()) {
-        m_available = true;
-        m_backendName = (m_graphHandle != nullptr) ? "Qualcomm Hexagon HTP" : "CPU NEON SIMD";
-        NPU_LOGI("Hexagon HTP Backend initialized (graph bound: %s): %s",
-                 (m_graphHandle != nullptr ? "yes" : "no"), m_backendName);
-    } else {
-        m_available = true;
-        m_backendName = "CPU NEON SIMD";
-        NPU_LOGI("CPU NEON SIMD engine active: %s", m_backendName);
-    }
+    // No compiled QNN HTP context graph is bundled yet; avoid dead dlopen/QnnBackend_create
+    // startup overhead and vendor .so crash risk until a real graph binary is wired in.
+    m_available = true;
+    m_backendName = "CPU NEON SIMD";
+    NPU_LOGI("CPU NEON SIMD engine active: %s", m_backendName);
 
     m_initialized = true;
     return m_available;

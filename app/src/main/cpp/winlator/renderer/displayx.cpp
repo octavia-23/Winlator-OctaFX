@@ -33,6 +33,8 @@ using PFNASURFACETRANSACTIONSETONCOMPLETE = void (*)(ASurfaceTransaction*, void*
 using PFNASURFACETRANSACTIONSETONCOMMIT = void (*)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
 using PFNASURFACETRANSACTIONSETENABLEBACKPRESSURE = void (*)(ASurfaceTransaction*, ASurfaceControl*, bool);
 using PFNASURFACETRANSACTIONSETFRAMETIMELINE = void (*)(ASurfaceTransaction*, AVsyncId);
+using PFNASURFACETRANSACTIONSETFRAMERATE = void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
+using PFNASURFACETRANSACTIONSETFRAMERATEWITHCHANGESTRATEGY = void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
 using PFNASURFACETRANSACTIONCREATE = ASurfaceTransaction* (*)();
 using PFNASURFACETRANSACTIONDELETE = void (*)(ASurfaceTransaction*);
 using PFNASURFACETRANSACTIONAPPLY = void (*)(ASurfaceTransaction*);
@@ -68,6 +70,8 @@ static PFNASURFACETRANSACTIONSETONCOMMIT pfnASurfaceTransactionSetOnCommit = nul
 static PFNASURFACETRANSACTIONSETENABLEBACKPRESSURE pfnASurfaceTransactionSetEnableBackPressure = nullptr;
 static PFNASURFACETRANSACTIONSTATSGETPRESENTFENCEFD pfnASurfaceTransactionStatsGetPresentFenceFd = nullptr;
 static PFNASURFACETRANSACTIONSETFRAMETIMELINE pfnASurfaceTransactionSetFrameTimeline = nullptr;
+static PFNASURFACETRANSACTIONSETFRAMERATE pfnASurfaceTransactionSetFrameRate = nullptr;
+static PFNASURFACETRANSACTIONSETFRAMERATEWITHCHANGESTRATEGY pfnASurfaceTransactionSetFrameRateWithChangeStrategy = nullptr;
 static PFNASURFACETRANSACTIONCREATE pfnASurfaceTransactionCreate = nullptr;
 static PFNASURFACETRANSACTIONDELETE pfnASurfaceTransactionDelete = nullptr;
 static PFNASURFACETRANSACTIONAPPLY pfnASurfaceTransactionApply = nullptr;
@@ -323,7 +327,10 @@ void DisplayX::networkThreadLoop() {
                             presentRequest->window = swapchain->window;
                             presentRequest->swapchainId = id;
                             
-                            presentRequests.push(std::move(presentRequest));
+                            if (auto superseded = presentRequests.push(std::move(presentRequest))) {
+                                if (superseded->sync_fence >= 0) close(superseded->sync_fence);
+                                sendCompleteAck(superseded);
+                            }
                             if (xServer->isShowFPS.load(std::memory_order_relaxed))
                                 env->CallVoidMethod(xServer->xserverDisplayActivity, cache->updateFrameRating, swapchain->window->windowObj);
                             if (!presentRR) presentLock.notify();
@@ -446,21 +453,49 @@ void DisplayX::onCommitCallback(void *context, ASurfaceTransactionStats *stats) 
     // SurfaceFlinger commit callback
 }
 
+void DisplayX::sendCompleteAck(const std::unique_ptr<PresentRequest> &request) {
+    if (!request) return;
+    if (request->clientFd >= 0 && request->drawable && request->drawable->isDisplayX) {
+        int requestCode = 4;
+        write(request->clientFd, &requestCode, 4);
+        write(request->clientFd, &request->swapchainId, 1);
+        write(request->clientFd, &request->presentId, 8);
+    }
+}
+
+void DisplayX::applyFrameRateHint(ASurfaceTransaction *transaction, ASurfaceControl *control, float hz) {
+    if (!transaction || !control || hz <= 10.0f) return;
+    {
+        std::lock_guard<std::mutex> lock(frameRateMutex);
+        auto it = appliedFrameRates.find(control);
+        if (it != appliedFrameRates.end() && std::fabs(it->second - hz) < 0.5f) return;
+    }
+    // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1
+    // ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS = 0
+    if (pfnASurfaceTransactionSetFrameRateWithChangeStrategy) {
+        pfnASurfaceTransactionSetFrameRateWithChangeStrategy(transaction, control, hz, 1, 0);
+        std::lock_guard<std::mutex> lock(frameRateMutex);
+        appliedFrameRates[control] = hz;
+    } else if (pfnASurfaceTransactionSetFrameRate) {
+        pfnASurfaceTransactionSetFrameRate(transaction, control, hz, 1);
+        std::lock_guard<std::mutex> lock(frameRateMutex);
+        appliedFrameRates[control] = hz;
+    }
+}
+
 void DisplayX::onCompleteCallback(void *context, ASurfaceTransactionStats *stats) {
     std::unique_ptr<OnCompleteContext> completeContext(static_cast<OnCompleteContext *>(context));
     
     for (auto &request : completeContext->requests) {
-        if (request->presentId >= 0) {
-            int requestCode = 4;
-            write(request->clientFd, &requestCode, 4);
-            write(request->clientFd, &request->swapchainId, 1);
-            write(request->clientFd, &request->presentId, 8);
-        }
+        sendCompleteAck(request);
     }
 }
 
-void DisplayX::ensureFrameGenBuffers(int width, int height) {
-    if (frameGenBuffers[0] && frameGenBufferWidth == width && frameGenBufferHeight == height) {
+void DisplayX::ensureFrameGenBuffers(int width, int height, bool needsCpuAccess) {
+    if (frameGenBuffers[0]
+        && frameGenBufferWidth == width
+        && frameGenBufferHeight == height
+        && frameGenBuffersCpuAccessible == needsCpuAccess) {
         return;
     }
     releaseFrameGenBuffers();
@@ -473,19 +508,26 @@ void DisplayX::ensureFrameGenBuffers(int width, int height) {
 #ifndef AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER
 #define AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER (1ULL << 24)
 #endif
+    // Preserve hardware framebuffer compression (UBWC on Adreno, AFBC on Mali) and
+    // HWC direct-scanout eligibility for GPU-only FrameGen (Mode 1). Only add CPU
+    // read/write flags when the CPU NEON fallback (Mode 2) explicitly locks the buffer.
     desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                  AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
-                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                 AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    if (needsCpuAccess) {
+        desc.usage |= AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                      AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                      AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+    }
 
     int res0 = AHardwareBuffer_allocate(&desc, &frameGenBuffers[0]);
     int res1 = AHardwareBuffer_allocate(&desc, &frameGenBuffers[1]);
     if (res0 == 0 && res1 == 0) {
         frameGenBufferWidth = width;
         frameGenBufferHeight = height;
-        printf("DisplayX FrameGen: Allocated dual intermediate AHardwareBuffers (%dx%d)", width, height);
+        frameGenBuffersCpuAccessible = needsCpuAccess;
+        printf("DisplayX FrameGen: Allocated dual intermediate AHardwareBuffers (%dx%d, cpuAccess=%d)",
+               width, height, needsCpuAccess ? 1 : 0);
     } else {
         printf("DisplayX FrameGen: Failed to allocate intermediate AHardwareBuffers (res0=%d, res1=%d)", res0, res1);
         releaseFrameGenBuffers();
@@ -504,6 +546,7 @@ void DisplayX::releaseFrameGenBuffers() {
     }
     frameGenBufferWidth = 0;
     frameGenBufferHeight = 0;
+    frameGenBuffersCpuAccessible = false;
     prevFrameGenDrawable = nullptr;
     lastFrameGenArrivalTime = std::chrono::steady_clock::time_point{};
     smoothedFrameIntervalNs = 16666667LL;
@@ -567,9 +610,11 @@ void DisplayX::presentThreadLoop() {
                 pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, nullptr, presentRequest->sync_fence);
             }
             else {
-                int fgMode = effectComposer ? effectComposer->getFrameGenMode() : 0;
+                int fgMode = (effectComposer && !frameGenThermalSkip.load(std::memory_order_relaxed))
+                        ? effectComposer->getFrameGenMode()
+                        : 0;
                 if (fgMode > 0 && drawable->ahb && drawable->width > 0 && drawable->height > 0) {
-                    ensureFrameGenBuffers(drawable->width, drawable->height);
+                    ensureFrameGenBuffers(drawable->width, drawable->height, fgMode == FRAME_GEN_NPU);
                     if (frameGenBuffers[0] && prevFrameGenDrawable && prevFrameGenDrawable->ahb && prevFrameGenDrawable != drawable) {
                         auto arrivalTime = std::chrono::steady_clock::now();
                         if (lastFrameGenArrivalTime.time_since_epoch().count() > 0) {
@@ -624,6 +669,8 @@ void DisplayX::presentThreadLoop() {
                 }
                 
                 pfnASurfaceTransactionSetBufferTransparency(presentTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                float hintHz = (xServer && xServer->refreshRate > 10.0f) ? xServer->refreshRate : 60.0f;
+                applyFrameRateHint(presentTransaction, window->control, hintHz);
                 if (drawable->isDisplayX) {
                    completeContext->requests.push_back(std::move(presentRequest));
                 }    
@@ -666,6 +713,8 @@ void DisplayX::start() {
     pfnASurfaceTransactionSetBufferTransparency = reinterpret_cast<PFNASURFACETRANSACTIONSETBUFFERTRANSPARENCY>(dlsym(handle, "ASurfaceTransaction_setBufferTransparency"));
     pfnASurfaceTransactionStatsGetPresentFenceFd = reinterpret_cast<PFNASURFACETRANSACTIONSTATSGETPRESENTFENCEFD>(dlsym(handle, "ASurfaceTransactionStats_getPresentFenceFd"));
     pfnASurfaceTransactionSetFrameTimeline = reinterpret_cast<PFNASURFACETRANSACTIONSETFRAMETIMELINE>(dlsym(handle, "ASurfaceTransaction_setFrameTimeline"));
+    pfnASurfaceTransactionSetFrameRate = reinterpret_cast<PFNASURFACETRANSACTIONSETFRAMERATE>(dlsym(handle, "ASurfaceTransaction_setFrameRate"));
+    pfnASurfaceTransactionSetFrameRateWithChangeStrategy = reinterpret_cast<PFNASURFACETRANSACTIONSETFRAMERATEWITHCHANGESTRATEGY>(dlsym(handle, "ASurfaceTransaction_setFrameRateWithChangeStrategy"));
 
     pfnASurfaceTransactionCreate = reinterpret_cast<PFNASURFACETRANSACTIONCREATE>(dlsym(handle,"ASurfaceTransaction_create"));
     pfnASurfaceTransactionDelete = reinterpret_cast<PFNASURFACETRANSACTIONDELETE>(dlsym(handle,"ASurfaceTransaction_delete"));
@@ -772,7 +821,10 @@ void DisplayX::requestWindowUpdate(Window *window) {
     presentRequest->clientFd = -1;
     presentRequest->window = window;
     
-    presentRequests.push(std::move(presentRequest));
+    if (auto superseded = presentRequests.push(std::move(presentRequest))) {
+        if (superseded->sync_fence >= 0) close(superseded->sync_fence);
+        sendCompleteAck(superseded);
+    }
     if (!presentRR) presentLock.notify();
 }
 
@@ -811,6 +863,10 @@ void DisplayX::destroyWindowControl(Window *window) {
     if (!window) return;
     if (!window->control) return;
     
+    {
+        std::lock_guard<std::mutex> lock(frameRateMutex);
+        appliedFrameRates.erase(window->control);
+    }
     pfnASurfaceControlRelease(window->control);
     window->control = nullptr;
 }
@@ -1100,6 +1156,10 @@ void DisplayX::setPresentRR(bool presentRR) {
 
 void DisplayX::setBackPressure(bool backPressure) {
     this->backPressure = backPressure;
+}
+
+void DisplayX::setFrameGenThermalSkip(bool skip) {
+    this->frameGenThermalSkip.store(skip, std::memory_order_relaxed);
 }
 
 void DisplayX::setPrecisePresentation(bool precisePresentation) {

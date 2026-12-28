@@ -161,14 +161,18 @@ public final class SoCDetector {
             return;
         }
 
-        if (hardware.contains("mt6989") || hardware.contains("mt6991") || socModel.contains("dimensity 9300") || socModel.contains("dimensity 9400")) {
+        if (hardware.contains("mt6989") || hardware.contains("mt6991") || hardware.contains("mt6993")
+                || hardware.contains("mt6899")
+                || socModel.contains("dimensity 9300") || socModel.contains("dimensity 9400")
+                || socModel.contains("dimensity 9500") || socModel.contains("dimensity 8400")) {
             detectedPreset = Preset.DIMENSITY_FLAGSHIP;
-            socModelName = "MediaTek Dimensity 9300 / 9400 (All-Big-Core)";
+            socModelName = "MediaTek Dimensity All-Big-Core (" + (socModel.isEmpty() ? hardware : socModel) + ")";
             Log.i(TAG, "Matched: " + socModelName);
             return;
         }
 
-        if (hardware.startsWith("mt") || board.startsWith("mt")) {
+        if (hardware.contains("mt6897") || socModel.contains("dimensity 8300")
+                || hardware.startsWith("mt") || board.startsWith("mt")) {
             detectedPreset = Preset.DIMENSITY_STANDARD;
             socModelName = "MediaTek Dimensity (" + (socModel.isEmpty() ? hardware : socModel) + ")";
             Log.i(TAG, "Matched: " + socModelName);

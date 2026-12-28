@@ -713,4 +713,14 @@ Java_com_winlator_cmod_widget_XServerView_nativeGetFrameGenMode(JNIEnv *env, jcl
     return effectComposer.getFrameGenMode();
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_winlator_cmod_widget_XServerView_nativeSetFrameGenThermalSkip(JNIEnv *env, jclass obj, jboolean skip) {
+    displayX.setFrameGenThermalSkip(skip);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_winlator_cmod_widget_XServerView_nativeGetFrameGenBackendName(JNIEnv *env, jclass obj) {
+    return env->NewStringUTF(effectComposer.getActiveBackendName());
+}
+
 

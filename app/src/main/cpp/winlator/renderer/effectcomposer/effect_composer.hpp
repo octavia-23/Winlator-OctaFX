@@ -12,6 +12,10 @@
 #include "vulkan.hpp"
 #include "npu_frame_interpolator.hpp"
 
+#ifdef OCTAFX_HAS_ZEROFG
+#include "zerofg/zerofg.h"
+#endif
+
 class EffectComposer {
     private:
         struct PushConstants {
@@ -142,6 +146,20 @@ class EffectComposer {
         bool colorSwapEnabled = false;
         int frameGenMode = FRAME_GEN_OFF;
         std::unique_ptr<NPUFrameInterpolator> npuInterpolator;
+        uint32_t instanceApiVersion = VK_API_VERSION_1_1;
+        uint32_t effectiveApiVersion = VK_API_VERSION_1_1;
+        bool sync2Enabled = false;
+        bool storageExtendedFormatsEnabled = false;
+        bool float16Enabled = false;
+#ifdef OCTAFX_HAS_ZEROFG
+        std::unique_ptr<zerofg::Interpolator> zeroFgInterpolator;
+        uint32_t zeroFgWidth = 0;
+        uint32_t zeroFgHeight = 0;
+        uint64_t zeroFgSequence = 1;
+        bool zeroFgFailed = false;
+        zerofg::Capabilities zeroFgCaps{};
+        bool ensureZeroFg(int width, int height);
+#endif
         bool initialized = false;
         std::atomic_bool isOperationPending{false};
         std::mutex executionMutex;

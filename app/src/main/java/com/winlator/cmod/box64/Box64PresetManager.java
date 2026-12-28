@@ -44,10 +44,12 @@ public abstract class Box64PresetManager {
             envVars.put(ucPrefix+"_DYNAREC_FORWARD", "128");
             envVars.put(ucPrefix+"_DYNAREC_CALLRET", "0");
             envVars.put(ucPrefix+"_DYNAREC_WAIT", "0");
+            envVars.put(ucPrefix+"_DYNAREC_PAUSE", "3");
             if (ucPrefix.equals("BOX64")) {
                 envVars.put("BOX64_AVX", "0");
                 envVars.put("BOX64_UNITYPLAYER", "1");
                 envVars.put("BOX64_MMAP32", "0");
+                envVars.put("BOX64_DYNACACHE", "1");
             }
         }
         else if (id.equals(Box64Preset.COMPATIBILITY)) {
@@ -60,10 +62,12 @@ public abstract class Box64PresetManager {
             envVars.put(ucPrefix+"_DYNAREC_FORWARD", "128");
             envVars.put(ucPrefix+"_DYNAREC_CALLRET", "0");
             envVars.put(ucPrefix+"_DYNAREC_WAIT", "1");
+            envVars.put(ucPrefix+"_DYNAREC_PAUSE", "3");
             if (ucPrefix.equals("BOX64")) {
                 envVars.put("BOX64_AVX", "0");
                 envVars.put("BOX64_UNITYPLAYER", "1");
                 envVars.put("BOX64_MMAP32", "0");
+                envVars.put("BOX64_DYNACACHE", "1");
             }
         }
         else if (id.equals(Box64Preset.INTERMEDIATE)) {
@@ -76,10 +80,14 @@ public abstract class Box64PresetManager {
             envVars.put(ucPrefix+"_DYNAREC_FORWARD", "128");
             envVars.put(ucPrefix+"_DYNAREC_CALLRET", "1");
             envVars.put(ucPrefix+"_DYNAREC_WAIT", "1");
+            envVars.put(ucPrefix+"_DYNAREC_PAUSE", "3");
             if (ucPrefix.equals("BOX64")) {
                 envVars.put("BOX64_AVX", "0");
                 envVars.put("BOX64_UNITYPLAYER", "0");
                 envVars.put("BOX64_MMAP32", "1");
+                envVars.put("BOX64_DYNACACHE", "1");
+                envVars.put("BOX64_SSE_FLUSHTO0", "1");
+                envVars.put("BOX64_DYNAREC_BLEEDING_EDGE", "1");
             }
         }
         else if (id.equals(Box64Preset.PERFORMANCE)) {
@@ -92,11 +100,14 @@ public abstract class Box64PresetManager {
             envVars.put(ucPrefix+"_DYNAREC_FORWARD", "512");
             envVars.put(ucPrefix+"_DYNAREC_CALLRET", "1");
             envVars.put(ucPrefix+"_DYNAREC_WAIT", "1");
+            envVars.put(ucPrefix+"_DYNAREC_PAUSE", "3");
             if (ucPrefix.equals("BOX64")) {
                 envVars.put("BOX64_AVX", "0");
                 envVars.put("BOX64_UNITYPLAYER", "0");
                 envVars.put("BOX64_MMAP32", "1");
-
+                envVars.put("BOX64_DYNACACHE", "1");
+                envVars.put("BOX64_SSE_FLUSHTO0", "1");
+                envVars.put("BOX64_DYNAREC_BLEEDING_EDGE", "1");
             }
         }
         else if (id.equals(Box64Preset.ARM9_TURBO)) {
@@ -109,6 +120,7 @@ public abstract class Box64PresetManager {
             envVars.put(ucPrefix+"_DYNAREC_FORWARD", "1024");
             envVars.put(ucPrefix+"_DYNAREC_CALLRET", "1");
             envVars.put(ucPrefix+"_DYNAREC_WAIT", "1");
+            envVars.put(ucPrefix+"_DYNAREC_PAUSE", "3");
             envVars.put(ucPrefix+"_DYNAREC_WEAKBARRIER", "1");
             envVars.put(ucPrefix+"_DYNAREC_DIRTY", "1");
             if (ucPrefix.equals("BOX64") || ucPrefix.equals("WOWBOX64")) {
@@ -116,6 +128,8 @@ public abstract class Box64PresetManager {
                 envVars.put("BOX64_UNITYPLAYER", "0");
                 envVars.put("BOX64_MMAP32", "1");
                 envVars.put("BOX64_DYNAREC_NATIVEFLAGS", "1");
+                envVars.put("BOX64_DYNACACHE", "1");
+                envVars.put("BOX64_SSE_FLUSHTO0", "1");
             }
         }
         else if (id.startsWith(Box64Preset.CUSTOM)) {

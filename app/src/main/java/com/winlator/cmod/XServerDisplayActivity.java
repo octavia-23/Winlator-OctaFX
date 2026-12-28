@@ -443,10 +443,17 @@ public class XServerDisplayActivity extends AppCompatActivity {
             ProcessHelper.lockCriticalMemory();
         }
 
-        if (container != null && container.isSustainedPerformance()) {
-            com.winlator.cmod.core.ADPFManager.setSustainedPerformanceMode(this, true);
-            adpfManager = new com.winlator.cmod.core.ADPFManager();
-            adpfManager.init(this, refreshRate);
+        if (container != null) {
+            String perfProfile = shortcut != null
+                    ? shortcut.getExtra("perfProfile", container.getExtra("perfProfile", "sustained"))
+                    : container.getExtra("perfProfile", "sustained");
+            com.winlator.cmod.core.ADPFManager.Mode adpfMode = "peak".equalsIgnoreCase(perfProfile)
+                    ? com.winlator.cmod.core.ADPFManager.Mode.PEAK_COOLED
+                    : com.winlator.cmod.core.ADPFManager.Mode.SUSTAINED;
+            if (container.isSustainedPerformance() || adpfMode == com.winlator.cmod.core.ADPFManager.Mode.PEAK_COOLED) {
+                adpfManager = new com.winlator.cmod.core.ADPFManager();
+                adpfManager.init(this, refreshRate, adpfMode);
+            }
         }
 
         if (shortcutPath != null && !shortcutPath.isEmpty()) {
@@ -615,6 +622,12 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
                 if (adpfManager != null && window.isApplicationWindow()) {
                     adpfManager.onFrame();
+                    if (xServerView != null) {
+                        xServerView.nativeSetFrameGenThermalSkip(adpfManager.isThermalWarning()
+                                && !"peak".equalsIgnoreCase(shortcut != null
+                                        ? shortcut.getExtra("perfProfile", container != null ? container.getExtra("perfProfile", "sustained") : "sustained")
+                                        : (container != null ? container.getExtra("perfProfile", "sustained") : "sustained")));
+                    }
                 }
             }
 
@@ -818,8 +831,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
     public void onResume() {
         super.onResume();
 
-        if (container != null && container.isSustainedPerformance()) {
-            com.winlator.cmod.core.ADPFManager.setSustainedPerformanceMode(this, true);
+        com.winlator.cmod.core.ADPFManager.setGameStatePlaying(this, true);
+        if (adpfManager != null) {
+            adpfManager.resume();
         }
 
         if (environment != null) {
@@ -837,8 +851,9 @@ public class XServerDisplayActivity extends AppCompatActivity {
         if (taskManagerSidebar != null) taskManagerSidebar.stop();
         super.onPause();
 
-        if (container != null && container.isSustainedPerformance()) {
-            com.winlator.cmod.core.ADPFManager.setSustainedPerformanceMode(this, false);
+        com.winlator.cmod.core.ADPFManager.setGameStatePlaying(this, false);
+        if (adpfManager != null) {
+            adpfManager.pause();
         }
 
         if (!isInPictureInPictureMode()) {
@@ -2661,23 +2676,38 @@ public class XServerDisplayActivity extends AppCompatActivity {
         String bcnEmulation = graphicsDriverConfig.get("bcnEmulation");
         String bcnEmulationType = graphicsDriverConfig.get("bcnEmulationType");
 
+        int gpuVendorId = GPUInformation.getVendorID(null, null);
+        String gpuRendererLower = GPUInformation.getRenderer(null, null).toLowerCase(java.util.Locale.ROOT);
+        String driverLower = graphicsDriver != null ? graphicsDriver.toLowerCase(java.util.Locale.ROOT) : "";
+        boolean isAdreno = gpuVendorId == 0x5143 || gpuRendererLower.contains("adreno");
+        boolean isXclipse = gpuRendererLower.contains("xclipse");
+        boolean isPanvk = driverLower.contains("panvk") || driverLower.contains("panfrost")
+                || gpuRendererLower.contains("panvk") || gpuRendererLower.contains("panfrost");
+        boolean skipBcnEmulation = isAdreno || isXclipse || isPanvk;
+
         switch (bcnEmulation) {
             case "auto" -> {
-                if (bcnEmulationType.equals("compute") && GPUInformation.getVendorID(null, null) != 0x5143) {
-                    envVars.put("ENABLE_BCN_COMPUTE", "1");
-                    envVars.put("BCN_COMPUTE_AUTO", "1");
+                if (skipBcnEmulation) {
+                    // PanVK v4.x (Kraid) and Xclipse decode BCn natively; decoding in the wrapper
+                    // runs BCn conversion twice, breaking textures and hurting performance.
+                    envVars.put("WRAPPER_EMULATE_BCN", "0");
+                } else {
+                    if (bcnEmulationType.equals("compute")) {
+                        envVars.put("ENABLE_BCN_COMPUTE", "1");
+                        envVars.put("BCN_COMPUTE_AUTO", "1");
+                    }
+                    envVars.put("WRAPPER_EMULATE_BCN", "3");
                 }
-                envVars.put("WRAPPER_EMULATE_BCN", "3");
             }
             case "full" -> {
-                if (bcnEmulationType.equals("compute") && GPUInformation.getVendorID(null, null) != 0x5143) {
+                if (bcnEmulationType.equals("compute") && !isAdreno && !isPanvk) {
                     envVars.put("ENABLE_BCN_COMPUTE", "1");
                     envVars.put("BCN_COMPUTE_AUTO", "0");
                 }
                 envVars.put("WRAPPER_EMULATE_BCN", "2");
             }
             case "none" -> envVars.put("WRAPPER_EMULATE_BCN", "0");
-            default -> envVars.put("WRAPPER_EMULATE_BCN", "1");
+            default -> envVars.put("WRAPPER_EMULATE_BCN", skipBcnEmulation ? "0" : "1");
         }
 
         String bcnEmulationCache = graphicsDriverConfig.get("bcnEmulationCache");
@@ -2692,7 +2722,56 @@ public class XServerDisplayActivity extends AppCompatActivity {
             envVars.put("VKBASALT_CONFIG", vkbasaltConfig);
         }
 
-        // Ensure Mesa shader cache persistence across launches and IR3 optimizations
+        // Prevent glibc malloc arena explosion (8 x CPU cores) inside containers.
+        if (!envVars.has("MALLOC_ARENA_MAX")) {
+            envVars.put("MALLOC_ARENA_MAX", "2");
+        }
+
+        // Cross-GPU VKD3D stability & pacing defaults (only when user has not overridden).
+        if (!envVars.has("VKD3D_CONFIG")) {
+            envVars.put("VKD3D_CONFIG", "no_upload_hvv,single_queue");
+        }
+
+        // Cross-GPU DXVK tuning via DXVK_CONFIG (non-destructive; never overwrites game dxvk.conf).
+        if (!envVars.has("DXVK_CONFIG")) {
+            String activeProfile = shortcut != null
+                    ? shortcut.getExtra("perfProfile", container != null ? container.getExtra("perfProfile", "sustained") : "sustained")
+                    : (container != null ? container.getExtra("perfProfile", "sustained") : "sustained");
+            boolean isPeakProfile = "peak".equalsIgnoreCase(activeProfile);
+            int affinityCount = 4;
+            try {
+                String cpuList = shortcut != null
+                        ? shortcut.getExtra("cpuList", container != null ? container.getCPUList(true) : "4,5,6,7")
+                        : (container != null ? container.getCPUList(true) : "4,5,6,7");
+                if (cpuList != null && !cpuList.trim().isEmpty()) {
+                    affinityCount = cpuList.split(",").length;
+                }
+            } catch (Throwable ignored) {}
+            int compilerThreads = Math.max(2, Math.min(isPeakProfile ? 6 : 4, affinityCount));
+            String dxvkCfg = isPeakProfile
+                    ? "dxvk.numCompilerThreads=" + compilerThreads
+                    : "d3d11.maxTessFactor=16;dxvk.numCompilerThreads=" + compilerThreads;
+            envVars.put("DXVK_CONFIG", dxvkCfg);
+        }
+
+        // Opt-in Open FrameWarp low-latency acquire pacing Vulkan layer (VK_LAYER_OPEN_REFLEX).
+        String openReflex = shortcut != null
+                ? shortcut.getExtra("openReflex", container != null ? container.getExtra("openReflex", "0") : "0")
+                : (container != null ? container.getExtra("openReflex", "0") : "0");
+        if ("1".equals(openReflex) && !envVars.has("DISABLE_OPEN_REFLEX")) {
+            envVars.put("ENABLE_OPEN_REFLEX", "1");
+            String reflexFps = shortcut != null
+                    ? shortcut.getExtra("openReflexFps", container != null ? container.getExtra("openReflexFps", "") : "")
+                    : (container != null ? container.getExtra("openReflexFps", "") : "");
+            if (reflexFps != null && !reflexFps.trim().isEmpty() && !envVars.has("OPEN_REFLEX_FPS")) {
+                envVars.put("OPEN_REFLEX_FPS", reflexFps.trim());
+            }
+            if (!envVars.has("OPEN_REFLEX_LEAD_MS")) {
+                envVars.put("OPEN_REFLEX_LEAD_MS", "8");
+            }
+        }
+
+        // Ensure Mesa shader cache persistence across launches
         File shaderCacheDir = new File(imageFs.getRootDir(), "home/xuser/.cache");
         if (!shaderCacheDir.exists()) shaderCacheDir.mkdirs();
 
@@ -2702,7 +2781,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
         if (!envVars.has("MESA_SHADER_CACHE_MAX_SIZE")) {
             envVars.put("MESA_SHADER_CACHE_MAX_SIZE", "1024MB");
         }
-        if (!envVars.has("IR3_SHADER_DEBUG")) {
+        // IR3_SHADER_DEBUG=gcm is Adreno/freedreno-only; never leak it onto Mali/Xclipse.
+        if (isAdreno && !envVars.has("IR3_SHADER_DEBUG")) {
             envVars.put("IR3_SHADER_DEBUG", "gcm");
         }
     }

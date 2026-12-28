@@ -855,7 +855,9 @@ public class ContainerDetailFragment extends Fragment implements DXVKConfigDialo
                         container.putExtra("memoryDefense", cbMemoryDefense.isChecked() ? "1" : "0");
                     }
                     if (cbSustainedPerformance != null) {
-                        container.setSustainedPerformance(cbSustainedPerformance.isChecked());
+                        boolean sustained = cbSustainedPerformance.isChecked();
+                        container.setSustainedPerformance(sustained);
+                        container.putExtra("perfProfile", sustained ? "sustained" : "peak");
                     }
                     container.setFullscreenStretched(fullscreenStretched);
                     container.setExclusiveXInput(exclusiveXInput);
@@ -924,7 +926,9 @@ public class ContainerDetailFragment extends Fragment implements DXVKConfigDialo
                         extraData.put("memoryDefense", cbMemoryDefense.isChecked() ? "1" : "0");
                     }
                     if (cbSustainedPerformance != null) {
-                        data.put("sustainedPerformance", cbSustainedPerformance.isChecked());
+                        boolean sustained = cbSustainedPerformance.isChecked();
+                        data.put("sustainedPerformance", sustained);
+                        extraData.put("perfProfile", sustained ? "sustained" : "peak");
                     }
                     data.put("extraData", extraData);
 

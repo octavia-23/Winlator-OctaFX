@@ -9,6 +9,26 @@ add_subdirectory(patchelf)
 add_subdirectory(adrenotools)
 add_subdirectory(arm_asr)
 
+# Optional ZeroFG v1.3.0 (Vulkan 1.3 motion-compensated frame generation).
+# Uses shipped prebuilt SPIR-V headers so no Python/spirv-opt host tool is required.
+set(OCTAFX_HAS_ZEROFG OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/zerofg/CMakeLists.txt")
+    set(ZEROFG_PREBUILT_SHADERS ON CACHE BOOL "" FORCE)
+    add_subdirectory(zerofg)
+    set(OCTAFX_HAS_ZEROFG ON)
+endif()
+
+# Compile Vulkan 1.1/1.2 fallback motion-compensated FrameGen compute shader from source.
+set(EFFECT_COMPOSER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/winlator/renderer/effectcomposer)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/lsfg_interpolate_spv.h
+    COMMAND glslangValidator -V --vn lsfg_interpolate_spv
+            -x -o ${CMAKE_CURRENT_BINARY_DIR}/lsfg_interpolate_spv.h
+            ${EFFECT_COMPOSER_DIR}/lsfg_interpolate.comp
+    DEPENDS ${EFFECT_COMPOSER_DIR}/lsfg_interpolate.comp
+    COMMENT "Compiling lsfg_interpolate.comp -> lsfg_interpolate_spv.h"
+)
+
 # Add Winlator shared library
 add_library(winlator SHARED
         xr/engine.c
@@ -34,10 +54,21 @@ add_library(winlator SHARED
         winlator/renderer/displayx.cpp
         winlator/renderer/effectcomposer/effect_composer.cpp
         winlator/renderer/effectcomposer/npu_frame_interpolator.cpp
+        ${CMAKE_CURRENT_BINARY_DIR}/lsfg_interpolate_spv.h
+)
+
+set_target_properties(winlator PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
 )
 
 target_compile_options(winlator PRIVATE -Wall -Wextra)
-target_include_directories(winlator PRIVATE winlator/renderer winlator/renderer/effectcomposer)
+target_include_directories(winlator PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}
+        winlator/renderer
+        winlator/renderer/effectcomposer
+)
 
 target_link_libraries(winlator
         log
@@ -52,6 +83,11 @@ target_link_libraries(winlator
         vulkan
         dl
 )
+
+if(OCTAFX_HAS_ZEROFG)
+    target_compile_definitions(winlator PRIVATE OCTAFX_HAS_ZEROFG=1)
+    target_link_libraries(winlator zerofg::zerofg)
+endif()
 
 # Add Fake Input library for controller emulation (loaded via LD_PRELOAD)
 add_library(fakeinput SHARED

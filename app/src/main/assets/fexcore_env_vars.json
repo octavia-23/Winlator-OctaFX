@@ -13,5 +13,6 @@
     {"name" : "FEX_MONOHACKS", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "1"},
     {"name" : "FEX_HIDEHYPERVISORBIT", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "0"},
     {"name" : "FEX_DISABLEL2CACHE", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "0"},
-    {"name" : "FEX_DYNAMICL1CACHE", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "0"}
+    {"name" : "FEX_DYNAMICL1CACHE", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "0"},
+    {"name" : "FEX_DISKCACHE", "values" : ["0", "1"], "toggleSwitch" : true, "defaultValue" : "0"}
 ]

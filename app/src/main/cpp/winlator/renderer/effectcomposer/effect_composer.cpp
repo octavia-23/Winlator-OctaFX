@@ -63,6 +63,12 @@ void EffectComposer::handleDeviceLoss() {
 void EffectComposer::cleanup() {
     if (device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device);
+#ifdef OCTAFX_HAS_ZEROFG
+        zeroFgInterpolator.reset();
+        zeroFgWidth = 0;
+        zeroFgHeight = 0;
+        zeroFgFailed = false;
+#endif
         cleanupAHBImages();
 
         if (frameGenSampler != VK_NULL_HANDLE) {
@@ -315,18 +321,59 @@ bool EffectComposer::vulkanInterpolate(Drawable *prevDrawable, Drawable *currDra
                              0, 0, nullptr, 0, nullptr, barrierCount, barriers);
     }
 
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, frameGenPipeline);
+    bool usedZeroFg = false;
+#ifdef OCTAFX_HAS_ZEROFG
+    if (ensureZeroFg(width, height)) {
+        zerofg::Image zPrev{};
+        zPrev.image = prevImg->image;
+        zPrev.view = prevImg->imageView;
+        zPrev.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        zPrev.format = VK_FORMAT_R8G8B8A8_UNORM;
+        zPrev.width = static_cast<uint32_t>(width);
+        zPrev.height = static_cast<uint32_t>(height);
+        zPrev.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        zPrev.sequence = zeroFgSequence;
 
-    PushConstants constants{};
-    constants.width = width;
-    constants.height = height;
-    vkCmdPushConstants(commandBuffer, frameGenPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+        zerofg::Image zCurr = zPrev;
+        zCurr.image = currImg->image;
+        zCurr.view = currImg->imageView;
+        zCurr.sequence = zeroFgSequence + 1;
 
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, frameGenPipelineLayout, 0, 1, &frameGenDescriptorSet, 0, nullptr);
+        zerofg::Image zOut{};
+        zOut.image = outImg->image;
+        zOut.view = outImg->imageView;
+        zOut.layout = VK_IMAGE_LAYOUT_GENERAL;
+        zOut.format = VK_FORMAT_R8G8B8A8_UNORM;
+        zOut.width = static_cast<uint32_t>(width);
+        zOut.height = static_cast<uint32_t>(height);
+        zOut.usage = VK_IMAGE_USAGE_STORAGE_BIT;
 
-    uint32_t groupCountX = (width + 15) / 16;
-    uint32_t groupCountY = (height + 15) / 16;
-    vkCmdDispatch(commandBuffer, groupCountX, groupCountY, 1);
+        zerofg::Status zStatus = zeroFgInterpolator->Interpolate(
+                commandBuffer, 0, zPrev, zCurr, 0.5f, zOut);
+        if (zStatus == zerofg::Status::kSuccess) {
+            zeroFgSequence++;
+            usedZeroFg = true;
+        } else {
+            printf("ZeroFG: Interpolate failed (%d); falling back to motion compute shader",
+                   static_cast<int>(zStatus));
+        }
+    }
+#endif
+
+    if (!usedZeroFg) {
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, frameGenPipeline);
+
+        PushConstants constants{};
+        constants.width = width;
+        constants.height = height;
+        vkCmdPushConstants(commandBuffer, frameGenPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, frameGenPipelineLayout, 0, 1, &frameGenDescriptorSet, 0, nullptr);
+
+        uint32_t groupCountX = (width + 15) / 16;
+        uint32_t groupCountY = (height + 15) / 16;
+        vkCmdDispatch(commandBuffer, groupCountX, groupCountY, 1);
+    }
 
     // 5. Post-compute memory barrier making shader write available to external memory readers
     VkImageMemoryBarrier postBarrier{};
@@ -395,8 +442,61 @@ bool EffectComposer::generateFrame(Drawable *prevDrawable, Drawable *currDrawabl
     return false;
 }
 
+#ifdef OCTAFX_HAS_ZEROFG
+bool EffectComposer::ensureZeroFg(int width, int height) {
+    if (zeroFgFailed || !sync2Enabled || !storageExtendedFormatsEnabled || effectiveApiVersion < VK_API_VERSION_1_3) {
+        return false;
+    }
+    if (!zeroFgInterpolator) {
+        zerofg::CreateInfo info{};
+        info.vulkan.instance = instance;
+        info.vulkan.physical_device = physicalDevice;
+        info.vulkan.device = device;
+        info.vulkan.get_instance_proc_addr = vkGetInstanceProcAddr;
+        info.mode = zerofg::Mode::kReallyZero;
+        info.backend = zerofg::Backend::kAuto;
+        info.frame_context_count = 1;
+        info.capabilities = zeroFgCaps;
+
+        zerofg::Status status = zerofg::Status::kUnsupported;
+        zeroFgInterpolator = zerofg::Interpolator::Create(info, &status);
+        if (!zeroFgInterpolator) {
+            info.backend = zerofg::Backend::kCompat;
+            zeroFgInterpolator = zerofg::Interpolator::Create(info, &status);
+        }
+        if (!zeroFgInterpolator) {
+            printf("ZeroFG: Create unsupported/failed (%d); using motion-compensated compute fallback",
+                   static_cast<int>(status));
+            zeroFgFailed = true;
+            return false;
+        }
+    }
+    if (zeroFgWidth != static_cast<uint32_t>(width) || zeroFgHeight != static_cast<uint32_t>(height)) {
+        zerofg::Status rStatus = zeroFgInterpolator->Resize(
+                static_cast<uint32_t>(width),
+                static_cast<uint32_t>(height),
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_R8G8B8A8_UNORM);
+        if (rStatus != zerofg::Status::kSuccess) {
+            printf("ZeroFG: Resize(%dx%d) failed (%d); falling back", width, height, static_cast<int>(rStatus));
+            zeroFgInterpolator.reset();
+            zeroFgFailed = true;
+            return false;
+        }
+        zeroFgWidth = static_cast<uint32_t>(width);
+        zeroFgHeight = static_cast<uint32_t>(height);
+    }
+    return true;
+}
+#endif
+
 const char *EffectComposer::getActiveBackendName() const {
-    if (frameGenMode == FRAME_GEN_GPU) return "Vulkan Compute (Adreno 735)";
+    if (frameGenMode == FRAME_GEN_GPU) {
+#ifdef OCTAFX_HAS_ZEROFG
+        if (zeroFgInterpolator) return "ZeroFG v1.3 (Vulkan 1.3)";
+#endif
+        return "Vulkan Motion Compute";
+    }
     if (frameGenMode == FRAME_GEN_NPU) {
         if (npuInterpolator && npuInterpolator->isAvailable()) {
             return npuInterpolator->getBackendName();
@@ -407,6 +507,16 @@ const char *EffectComposer::getActiveBackendName() const {
 
 VkResult EffectComposer::createInstance() {
     VkResult result;
+    uint32_t loaderApiVersion = VK_API_VERSION_1_1;
+    auto pfnEnumVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    if (pfnEnumVersion) {
+        uint32_t queried = VK_API_VERSION_1_0;
+        if (pfnEnumVersion(&queried) == VK_SUCCESS && queried >= VK_API_VERSION_1_3) {
+            loaderApiVersion = VK_API_VERSION_1_3;
+        }
+    }
+    instanceApiVersion = loaderApiVersion;
     
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -414,7 +524,7 @@ VkResult EffectComposer::createInstance() {
     appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
     appInfo.pEngineName = "EffectComposer";
     appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_1;
+    appInfo.apiVersion = loaderApiVersion;
     
     if (enable_validation) {
         if (!areLayersPresent()) return VK_ERROR_INITIALIZATION_FAILED;
@@ -456,13 +566,12 @@ VkResult EffectComposer::pickPhysicalDevice() {
 }
 
 static uint32_t findQueueIndex(VkPhysicalDevice physicalDevice) {
-    uint32_t queueFamilyCount;
+    uint32_t queueFamilyCount = 0;
     std::vector<VkQueueFamilyProperties> queueFamilyProps;
-    VkResult result;
 
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
     if (queueFamilyCount == 0) {
-        printf("Failed to query queue family properties, result %d", result);
+        printf("Failed to query queue family properties (count=0)");
         return UINT32_MAX;
     }
     
@@ -483,7 +592,6 @@ static uint32_t findQueueIndex(VkPhysicalDevice physicalDevice) {
 
 VkResult EffectComposer::createDevice() {
     uint32_t queueIndex;
-    VkPhysicalDeviceFeatures enabledFeatures{};
     VkResult result;
     
     queueIndex = findQueueIndex(physicalDevice);
@@ -491,6 +599,56 @@ VkResult EffectComposer::createDevice() {
         printf("Failed to find suitable queue index");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+
+    VkPhysicalDeviceProperties devProps{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &devProps);
+    effectiveApiVersion = std::min(instanceApiVersion, devProps.apiVersion);
+
+    // Probe optional Vulkan 1.2/1.3 features for ZeroFG v1.3.0 without breaking older
+    // Vulkan 1.1/1.2 Mali or Adreno drivers.
+    VkPhysicalDeviceVulkan13Features supported13{};
+    supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceVulkan12Features supported12{};
+    supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    supported12.pNext = (effectiveApiVersion >= VK_API_VERSION_1_3) ? &supported13 : nullptr;
+    VkPhysicalDeviceFeatures2 supported2{};
+    supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported2.pNext = (effectiveApiVersion >= VK_API_VERSION_1_2) ? &supported12 : nullptr;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &supported2);
+
+    VkPhysicalDeviceFeatures enabledFeatures{};
+    storageExtendedFormatsEnabled = supported2.features.shaderStorageImageExtendedFormats == VK_TRUE;
+    enabledFeatures.shaderStorageImageExtendedFormats = storageExtendedFormatsEnabled ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceVulkan13Features enabled13{};
+    enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    sync2Enabled = effectiveApiVersion >= VK_API_VERSION_1_3 && supported13.synchronization2 == VK_TRUE;
+    enabled13.synchronization2 = sync2Enabled ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceVulkan12Features enabled12{};
+    enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    float16Enabled = effectiveApiVersion >= VK_API_VERSION_1_2 && supported12.shaderFloat16 == VK_TRUE;
+    enabled12.shaderFloat16 = float16Enabled ? VK_TRUE : VK_FALSE;
+    enabled12.pNext = sync2Enabled ? &enabled13 : nullptr;
+
+#ifdef OCTAFX_HAS_ZEROFG
+    VkPhysicalDeviceSubgroupProperties subgroupProps{};
+    subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &subgroupProps;
+    vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+
+    zeroFgCaps = {};
+    zeroFgCaps.effective_api_version = effectiveApiVersion;
+    zeroFgCaps.synchronization2_enabled = sync2Enabled;
+    zeroFgCaps.shader_storage_image_extended_formats_enabled = storageExtendedFormatsEnabled;
+    zeroFgCaps.shader_float16_supported = supported12.shaderFloat16 == VK_TRUE;
+    zeroFgCaps.shader_float16_enabled = float16Enabled;
+    zeroFgCaps.subgroup_size = subgroupProps.subgroupSize;
+    zeroFgCaps.subgroup_supported_stages = subgroupProps.supportedStages;
+    zeroFgCaps.subgroup_supported_operations = subgroupProps.supportedOperations;
+#endif
     
     VkDeviceQueueCreateInfo queueCreateInfo{};
     queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -502,6 +660,9 @@ VkResult EffectComposer::createDevice() {
     
     VkDeviceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    createInfo.pNext = (float16Enabled || sync2Enabled)
+            ? (void *)&enabled12
+            : nullptr;
     createInfo.queueCreateInfoCount = 1;
     createInfo.pQueueCreateInfos = &queueCreateInfo;
     createInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
@@ -722,7 +883,7 @@ VkResult EffectComposer::createPipelines() {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .codeSize = lsfg_interpolate_spv_size,
+        .codeSize = sizeof(lsfg_interpolate_spv),
         .pCode = (const uint32_t *)lsfg_interpolate_spv
     };
     result = vkCreateShaderModule(device, &frameGenShaderInfo, nullptr, &frameGenModule);
