@@ -622,8 +622,8 @@ public class XServerDisplayActivity extends AppCompatActivity {
 
                 if (adpfManager != null && window.isApplicationWindow()) {
                     adpfManager.onFrame();
-                    if (xServerView != null) {
-                        xServerView.nativeSetFrameGenThermalSkip(adpfManager.isThermalWarning()
+                    if (xServerView instanceof XServerView) {
+                        ((XServerView) xServerView).nativeSetFrameGenThermalSkip(adpfManager.isThermalWarning()
                                 && !"peak".equalsIgnoreCase(shortcut != null
                                         ? shortcut.getExtra("perfProfile", container != null ? container.getExtra("perfProfile", "sustained") : "sustained")
                                         : (container != null ? container.getExtra("perfProfile", "sustained") : "sustained")));

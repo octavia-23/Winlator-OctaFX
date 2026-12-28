@@ -1147,7 +1147,7 @@ VkResult EffectComposer::createComposerTexture(Drawable *drawable) {
 
     res = AHardwareBuffer_allocate(&outDesc, &drawable->composerTexture->dstBuffer);
     if (res != 0) {
-        printf("Failed to allocate destination AHardwareBuffer, result %d\n", result);
+        printf("Failed to allocate destination AHardwareBuffer, result %d\n", res);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
