@@ -309,12 +309,16 @@ void DisplayX::networkThreadLoop() {
                             read(events[i].data.fd, &present_id, 8);
                             
                             auto swapchain = clientSwapchains[id].get();
-                            if (!swapchain)
+                            if (!swapchain) {
+                                if (fence >= 0) close(fence);
                                 continue;
+                            }
                             
                             auto drawable = swapchain->images.at(index).get();
-                            if (!drawable)
+                            if (!drawable) {
+                                if (fence >= 0) close(fence);
                                 continue;
+                            }
                             
                             auto lock = presentLock.lock();   
                             
@@ -343,8 +347,21 @@ void DisplayX::networkThreadLoop() {
                             auto swapchain = clientSwapchains[id].get();
                             if (!swapchain)
                                 continue;
-                            
-                            swapchain->window->externalContent = nullptr;
+
+                            {
+                                // Clear dangling FrameGen reference before freeing swapchain images.
+                                auto lock = presentLock.lock();
+                                for (const auto &img : swapchain->images) {
+                                    if (img && img.get() == prevFrameGenDrawable) {
+                                        prevFrameGenDrawable = nullptr;
+                                        lastFrameGenArrivalTime = std::chrono::steady_clock::time_point{};
+                                        break;
+                                    }
+                                }
+                                if (swapchain->window) {
+                                    swapchain->window->externalContent = nullptr;
+                                }
+                            }
                             clientSwapchains.erase(id);
                             break;
                         }
@@ -554,6 +571,7 @@ void DisplayX::releaseFrameGenBuffers() {
 
 void DisplayX::presentThreadLoop() {
     ASurfaceTransaction *presentTransaction = pfnASurfaceTransactionCreate();
+    ASurfaceTransaction *syntheticTransaction = pfnASurfaceTransactionCreate();
     
     if (isPerformanceHintAPIAvailable() && perfMode) {
         performanceHintManager = pfnAPerformanceHintGetManager();
@@ -601,19 +619,38 @@ void DisplayX::presentThreadLoop() {
             requests.pop();
             
             auto window = presentRequest->window;
-            if (!window || !window->control) continue;
+            if (!window || !window->control) {
+                if (presentRequest->sync_fence >= 0) {
+                    close(presentRequest->sync_fence);
+                    presentRequest->sync_fence = -1;
+                }
+                sendCompleteAck(presentRequest);
+                continue;
+            }
         
             auto drawable = presentRequest->drawable;
-            if (!drawable) continue;
+            if (!drawable) {
+                if (presentRequest->sync_fence >= 0) {
+                    close(presentRequest->sync_fence);
+                    presentRequest->sync_fence = -1;
+                }
+                sendCompleteAck(presentRequest);
+                continue;
+            }
         
             if (!window->enabled) {
                 pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, nullptr, presentRequest->sync_fence);
+                presentRequest->sync_fence = -1;
+                if (drawable->isDisplayX) {
+                    completeContext->requests.push_back(std::move(presentRequest));
+                }
             }
             else {
                 int fgMode = (effectComposer && !frameGenThermalSkip.load(std::memory_order_relaxed))
                         ? effectComposer->getFrameGenMode()
                         : 0;
-                if (fgMode > 0 && drawable->ahb && drawable->width > 0 && drawable->height > 0) {
+                // Skip FrameGen on degenerate 1x1 surfaces (matches Ludashi 4547784).
+                if (fgMode > 0 && drawable->ahb && drawable->width > 1 && drawable->height > 1) {
                     ensureFrameGenBuffers(drawable->width, drawable->height, fgMode == FRAME_GEN_NPU);
                     if (frameGenBuffers[0] && prevFrameGenDrawable && prevFrameGenDrawable->ahb && prevFrameGenDrawable != drawable) {
                         auto arrivalTime = std::chrono::steady_clock::now();
@@ -638,11 +675,12 @@ void DisplayX::presentThreadLoop() {
                         auto genDoneTime = std::chrono::steady_clock::now();
 
                         if (genOk) {
-                            // Present synthetic buffer only if finished before midpoint deadline and no newer request is queued
+                            // Use a dedicated transaction so synthetic frames never re-apply
+                            // earlier windows' pending setBuffer calls or disturb vsyncId order.
                             if (genDoneTime < nativeDeadline && presentRequests.empty()) {
-                                pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, interBuffer, -1);
-                                pfnASurfaceTransactionSetBufferTransparency(presentTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-                                pfnASurfaceTransactionApply(presentTransaction);
+                                pfnASurfaceTransactionSetBuffer(syntheticTransaction, window->control, interBuffer, -1);
+                                pfnASurfaceTransactionSetBufferTransparency(syntheticTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                                pfnASurfaceTransactionApply(syntheticTransaction);
 
                                 auto remainingWait = nativeDeadline - std::chrono::steady_clock::now();
                                 if (remainingWait > std::chrono::nanoseconds(200000LL)) {
@@ -661,11 +699,26 @@ void DisplayX::presentThreadLoop() {
                     prevFrameGenDrawable = drawable;
                 }
 
-                if (effectComposer->isSuitableForColorSwap(drawable)) {
-                    pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, drawable->composerTexture->dstBuffer, presentRequest->sync_fence);
-                }
-                else {
-                    pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, drawable->ahb, presentRequest->sync_fence);
+                AHardwareBuffer *presentBuffer = (effectComposer && effectComposer->isSuitableForColorSwap(drawable))
+                        ? drawable->composerTexture->dstBuffer
+                        : drawable->ahb;
+                pfnASurfaceTransactionSetBuffer(presentTransaction, window->control, presentBuffer, presentRequest->sync_fence);
+                presentRequest->sync_fence = -1;
+
+                // Clear stale parent surface buffers when presenting upscaled frames (matches Ludashi c0a80dc).
+                if (presentBuffer && window->width > 0 && window->height > 0 && windowManager) {
+                    AHardwareBuffer_Desc bDesc{};
+                    AHardwareBuffer_describe(presentBuffer, &bDesc);
+                    Window *rootWin = windowManager->getRootWindow();
+                    if (rootWin && (static_cast<int>(bDesc.width) > window->width && static_cast<int>(bDesc.height) > window->height)) {
+                        Window *parent = window->parent;
+                        while (parent && parent != rootWin) {
+                            if (parent->control) {
+                                pfnASurfaceTransactionSetBuffer(presentTransaction, parent->control, nullptr, -1);
+                            }
+                            parent = parent->parent;
+                        }
+                    }
                 }
                 
                 pfnASurfaceTransactionSetBufferTransparency(presentTransaction, window->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -695,6 +748,10 @@ void DisplayX::presentThreadLoop() {
     
     if (isPerformanceHintAPIAvailable() && performanceHintSession) {
         pfnAPerformanceHintCloseSession(performanceHintSession);
+    }
+    if (pfnASurfaceTransactionDelete) {
+        if (syntheticTransaction) pfnASurfaceTransactionDelete(syntheticTransaction);
+        if (presentTransaction) pfnASurfaceTransactionDelete(presentTransaction);
     }
 }
 
